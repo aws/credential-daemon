@@ -119,7 +119,8 @@ What a user sees is in `ux.md`. The approval step is `presence-gated-operations/
 1.6. The canonical form SHALL include every field whose value changes what the daemon serves or
      whom it serves it to. For `config.toml`: all environment entries, ordered credential lists,
      identity types, SDK/CLI projection settings, and access control fields. For
-     `credentials.toml`: every credential's source type and provider configuration.
+     `credentials.toml`: every credential's source type and provider configuration, and its
+     boundary policy (1.10).
 
 1.7. The canonical form SHALL include the file's path relative to the data dir and the owner uid,
      so that copying a file to a different caller root produces a different canonical form.
@@ -131,6 +132,23 @@ What a user sees is in `ux.md`. The approval step is `presence-gated-operations/
 1.9. The canonical form SHALL be unambiguous: two file states that differ in any included field
      SHALL produce different bytes. Length-prefixed encoding is used to prevent field names or
      values from forging structure.
+
+1.10. A credential's boundary policy (`scoped-credentials` Requirement 2.1) SHALL be in the
+      canonical form of `credentials.toml` as follows:
+      - A credential with a boundary policy SHALL contribute the policy's normal form
+        (`scoped-credentials` Requirement 1.5), as a JSON value, not as the string the file
+        holds. Whitespace and key order in the file therefore do not affect the canonical form,
+        and any change to the policy's content does.
+      - A credential without one SHALL contribute nothing for it. A credential whose boundary was
+        never set and one whose boundary was removed SHALL have the same canonical form, because
+        both mean the credential has no boundary.
+      - Presence and absence SHALL produce different canonical forms. Adding, changing, or
+        removing a boundary by hand is therefore drift, and the credential is refused until it is
+        revalidated.
+      - A `boundary_policy` that does not parse, or fails `scoped-credentials` Requirement 1.2,
+        SHALL make its entry `CONFIG_INVALID`, not drifted: a request for that credential fails,
+        and the file's other credentials are unaffected (`scoped-credentials` Requirement 2.2).
+        It has no normal form, so there is nothing to compare and nothing to revalidate.
 
 ### Requirement 2: Drift is detected on load, before the file is used
 
@@ -305,7 +323,8 @@ What a user sees is in `ux.md`. The approval step is `presence-gated-operations/
      comparison, through a single shared verification step, immediately before the write and
      under the caller's per-uid write lock, held across both the check and the write. A deletion
      is a write here. This covers at least environment bootstrap, import, and login; credential
-     removal; credential logout; environment removal; `config set` and `config unset`; the commit
+     removal; credential logout; environment removal; `config set` and `config unset`;
+     `boundary/set` and `boundary/unset`; the commit
      of an approved request; revalidation; and renewal, background and on demand. Revalidation's
      base check (Requirement 4.10) is its form of this check. An operation that cannot perform
      the check, or whose check fails, SHALL fail and SHALL NOT write. A refused renewal seals

@@ -50,6 +50,7 @@ creds bootstrap (--credential <NAME> | --name-prefix <PREFIX>) [<PROVIDER> <PROV
 | `--credential <NAME>`, `--name <NAME>` | name | Credential to create or replace. Required unless `--name-prefix` is given. |
 | `--name-prefix <PREFIX>` | name, at most 32 characters | `aws-login` only. Name the credential after the account, role, and session that sign in, under this prefix. Conflicts with `--credential`/`--name`. |
 | `--tag <KEY=VALUE>` | tag, repeatable | Tags for the credential, before or after the provider. Given, they replace the credential's tags; omitted, a replaced credential keeps its tags. Needs a provider. See [creds tag](#creds-tag). |
+| `--boundary-policy <POLICY>` | inline JSON, `file://<path>`, `fileb://<path>` | A [boundary policy](#creds-boundary) for the credential, before or after the provider. AWS session credentials only. The document is checked before the sign-in starts and tried with AWS after it; if AWS refuses it, nothing is stored. Omitted, a replaced credential keeps its boundary; a bootstrap never removes one. Naming a different boundary from the stored one needs approval, as any replace does. Needs a provider. |
 
 With no provider, re-authenticates an existing credential from its saved configuration, as
 `creds login` does. Names are 1–64 characters of
@@ -268,10 +269,63 @@ lines call. On a terminal, a re-authentication demand runs the login flow and re
 | `--role <NAME>` | role | With `--account`, the role to fetch in that account. |
 | `--format <FORMAT>` | `credential-process`, `shell`, `fish`, `powershell` | Default: raw JSON. Shell formats export session credentials as `AWS_*`, and a token under the credential name, upper-cased. |
 | `--agentic` | | Declares an agentic caller. The daemon adds agent treatment in its audit trail; the claim can only add restriction. |
+| `--policy <POLICY>` | inline JSON, `file://<path>`, `fileb://<path>` | Narrows this fetch further by one IAM policy document, on top of the credential's boundary. The session is minted for this fetch alone. `creds` sends the document's text and the daemon checks it; the daemon never opens a path. Only AWS session credentials can be narrowed. |
 
 ```
 creds get --credential work --format credential-process
+creds get --credential agent-ro --policy file://list-only.json --format credential-process
 ```
+
+### creds boundary
+
+Show, set, or remove a credential's boundary policy. Every session served for a bounded
+credential is narrowed by it, whoever asks and however they ask. Adding a first boundary needs no
+approval, because it can only remove permissions. Replacing a boundary and removing one need
+approval, as every gated operation does. Only AWS session credentials can carry a boundary.
+
+### creds boundary set
+
+Set the boundary from inline JSON, `file://<path>`, or `fileb://<path>`. The policy is tried with
+AWS before it is stored, when the credential has a session to try it on; a policy AWS refuses is
+never stored. Setting the boundary it already has changes nothing.
+
+```
+creds boundary set --credential <NAME> --policy <POLICY>
+```
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--credential <NAME>` | name | Required. Alias `--name`. |
+| `--policy <POLICY>` | inline JSON, `file://<path>`, `fileb://<path>` | Required. One IAM policy document, at most 2,048 bytes once compacted. |
+
+```
+creds boundary set --credential agent-ro --policy file://ro.json
+```
+
+### creds boundary unset
+
+Remove the boundary. Sessions served afterwards carry every permission of the credential's role.
+Removing a boundary that is not there changes nothing and needs no approval.
+
+```
+creds boundary unset --credential <NAME>
+```
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--credential <NAME>` | name | Required. Alias `--name`. |
+
+### creds boundary show
+
+Print the boundary, with keys sorted as the daemon stores and sends it, and its digest.
+
+```
+creds boundary show --credential <NAME>
+```
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--credential <NAME>` | name | Required. Alias `--name`. |
 
 ### creds list
 

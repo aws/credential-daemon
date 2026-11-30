@@ -17,6 +17,7 @@ pub mod error;
 pub mod get;
 pub mod import;
 pub mod log;
+pub mod policy;
 pub mod presence;
 pub mod projection;
 pub mod providers;

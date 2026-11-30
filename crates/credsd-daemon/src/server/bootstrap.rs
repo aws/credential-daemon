@@ -20,6 +20,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use credsd_core::policy::PolicyDocument;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
@@ -175,6 +176,7 @@ pub async fn handle_profile_bootstrap(
         };
         params.tags = Some(credsd_core::tags::normalize(tags).map_err(bad)?);
     }
+    let boundary = requested_boundary(&params, params.credential.as_deref())?;
 
     let credential = match (&params.credential, &params.name_prefix, &params.provider) {
         (Some(credential), None, _) => credential.clone(),
@@ -218,7 +220,8 @@ pub async fn handle_profile_bootstrap(
     let files =
         TomlFiles::read(uid).map_err(|e| RpcError::domain(DomainCode::Internal, e.to_string()))?;
     precheck_for_write(daemon, uid, &files, BOTH)?;
-    let sources = Sources::read(&files, &credential, &params.provider)?;
+    let mut sources = Sources::read(&files, &credential, &params.provider)?;
+    sources.boundary_change = boundary_change(&files, &credential, boundary.as_ref());
     let kind = provider_kind(&params.provider, sources.stored.as_ref());
     let subject = Subject {
         credential: &credential,
@@ -281,6 +284,16 @@ pub async fn handle_profile_bootstrap(
         ProviderParams::StaticSecret(p) => bootstrap_static_secret(&data_dir, p, daemon),
         ProviderParams::Unknown => Err(RpcError::invalid_params("unknown provider type")),
     }?;
+    // Tried on the session the sign-in just produced; a refusal stores nothing, since the staging
+    // directory is dropped with the error (`scoped-credentials` Requirement 3.8).
+    let mut staged = staged;
+    let boundary_outcome = match &boundary {
+        Some(boundary) => {
+            Some(try_boundary(uid, &credential, &staged, &staging, boundary, daemon).await?)
+        }
+        None => None,
+    };
+    staged.boundary = boundary;
 
     commit_bootstrap(
         uid,
@@ -328,8 +341,14 @@ pub async fn handle_profile_bootstrap(
             confirm_aws_web_identity_federates(uid, &credential, config, daemon).await
         }
         (_, Some(identity)) => to_value(BootstrapResult {
+            boundary: boundary_outcome,
             credential: Some(credential),
             identity: Some(identity),
+        }),
+        _ if boundary_outcome.is_some() => to_value(BootstrapResult {
+            boundary: boundary_outcome,
+            credential: Some(credential),
+            identity: None,
         }),
         _ => to_value(OkResult {}),
     }
@@ -399,14 +418,19 @@ pub(crate) fn admit(
 ) -> Result<Option<Admitted>, RpcError> {
     let credential = subject.credential;
     let Sources {
-        stored, requested, ..
+        stored,
+        requested,
+        boundary_change,
+        ..
     } = sources;
+    // A replaced boundary is a different source; a first one is not (`scoped-credentials` 2.8).
     let reason = overwrite_reason(uid, credential)
         .map_err(|e| RpcError::domain(DomainCode::Internal, e.to_string()))?
         .filter(|_| {
-            !requested
-                .as_ref()
-                .is_some_and(|requested| same_provider_source(stored.as_ref(), requested))
+            boundary_change.is_some()
+                || !requested
+                    .as_ref()
+                    .is_some_and(|requested| same_provider_source(stored.as_ref(), requested))
         });
     Ok(match reason {
         None => None,
@@ -430,7 +454,11 @@ pub(crate) fn admit(
                         digest,
                         base,
                         identity_change,
-                        sso_change: describe_sso_change(stored.as_ref(), requested.as_ref()),
+                        sso_change: format!(
+                            "{}{}",
+                            describe_sso_change(stored.as_ref(), requested.as_ref()),
+                            boundary_change.as_deref().unwrap_or_default()
+                        ),
                     },
                     daemon,
                 );
@@ -479,6 +507,9 @@ fn stored_sso(stored: Option<&CredentialSource>) -> Option<&SsoConfig> {
 /// request named. Read once because the three disagreeing is how a challenge comes to describe a
 /// write other than the one performed.
 pub(crate) struct Sources {
+    /// The worded replacement of a stored boundary the request names, or `None` when there is
+    /// none to replace; see [`boundary_change`].
+    boundary_change: Option<String>,
     stored: Option<CredentialSource>,
     /// `None` for a provider whose replace is never exempt; see [`requested_source`].
     requested: Option<CredentialSource>,
@@ -493,6 +524,7 @@ impl Sources {
     ) -> Result<Self, RpcError> {
         let stored = stored_source(files, credential);
         Ok(Self {
+            boundary_change: None,
             requested: requested_source(provider, stored.as_ref())?,
             identity_type: provider_identity_type(provider)?,
             stored,
@@ -719,6 +751,7 @@ async fn bootstrap_aws_login_by_prefix(
         ));
     };
     let digest = params_digest("credential/bootstrap", &params)?;
+    let boundary = requested_boundary(&params, None)?;
     let files =
         TomlFiles::read(uid).map_err(|e| RpcError::domain(DomainCode::Internal, e.to_string()))?;
     precheck_for_write(daemon, uid, &files, BOTH)?;
@@ -735,7 +768,8 @@ async fn bootstrap_aws_login_by_prefix(
     .await?;
     // The name the identity decides, so the entry this would replace is only knowable here.
     let credential = normalize_name(&signed.identity.name_under(prefix));
-    let sources = Sources::read(&files, &credential, &params.provider)?;
+    let mut sources = Sources::read(&files, &credential, &params.provider)?;
+    sources.boundary_change = boundary_change(&files, &credential, boundary.as_ref());
     let kind = provider_kind(&params.provider, sources.stored.as_ref());
     let subject = Subject {
         credential: &credential,
@@ -746,11 +780,19 @@ async fn bootstrap_aws_login_by_prefix(
     provider
         .commit(signed)
         .map_err(|e| RpcError::domain(DomainCode::ProviderUnavailable, e.to_string()))?;
-    let staged = Staged {
+    let mut staged = Staged {
+        boundary: None,
         source: CredentialSource::AwsLogin(config),
         identity_type,
         allowed_roles: None,
     };
+    let boundary_outcome = match &boundary {
+        Some(boundary) => {
+            Some(try_boundary(uid, &credential, &staged, &staging, boundary, daemon).await?)
+        }
+        None => None,
+    };
+    staged.boundary = boundary;
     commit_bootstrap(
         uid,
         peer,
@@ -771,6 +813,7 @@ async fn bootstrap_aws_login_by_prefix(
     daemon.evict_caller(uid);
     info!(credential = %credential, provider = kind.as_str(), "bootstrap complete");
     to_value(BootstrapResult {
+        boundary: boundary_outcome,
         credential: Some(credential),
         identity: Some(identity),
     })
@@ -844,7 +887,10 @@ pub(crate) async fn commit_bootstrap(
             // the write holds (`credential-retrieval-api` Req 17 AC 11).
             let stored = stored_source(&files, subject.credential);
             let written = staged.written_source(stored.as_ref());
-            let same_source = same_provider_source(stored.as_ref(), &written);
+            let replaced_boundary =
+                boundary_change(&files, subject.credential, staged.boundary.as_ref());
+            let same_source =
+                replaced_boundary.is_none() && same_provider_source(stored.as_ref(), &written);
             let gated = match overwrite_reason(uid, subject.credential)
                 .map_err(|e| RpcError::domain(DomainCode::Internal, e.to_string()))?
             {
@@ -868,9 +914,12 @@ pub(crate) async fn commit_bootstrap(
                     same_source,
                 )),
             };
-            Ok((files, verified, gated, stored, written))
+            Ok((files, verified, gated, stored, written, replaced_boundary))
         });
-    let (files, mut verified, gated, stored, written) = match (read, &gate.admitted) {
+    let (files, mut verified, gated, stored, written, replaced_boundary) = match (
+        read,
+        &gate.admitted,
+    ) {
         (Ok(read), _) => read,
         (Err(e), None) => return Err(e),
         // Entry already spent the approval, so an unreadable record here is the approve path's
@@ -977,7 +1026,11 @@ pub(crate) async fn commit_bootstrap(
                         digest: gate.digest,
                         base,
                         identity_change,
-                        sso_change: describe_sso_change(stored.as_ref(), Some(&written)),
+                        sso_change: format!(
+                            "{}{}",
+                            describe_sso_change(stored.as_ref(), Some(&written)),
+                            replaced_boundary.as_deref().unwrap_or_default()
+                        ),
                     },
                     daemon,
                 );
@@ -1016,6 +1069,9 @@ pub(crate) struct Staged {
     pub(crate) source: CredentialSource,
     pub(crate) identity_type: Option<IdentityType>,
     pub(crate) allowed_roles: Option<Vec<RolePair>>,
+    /// The boundary the request names, written with the entry; `None` keeps the stored one
+    /// (`scoped-credentials` Requirement 2.8).
+    pub(crate) boundary: Option<PolicyDocument>,
 }
 
 impl Staged {
@@ -1643,6 +1699,151 @@ fn describe_sso_change(
     format!("; {}{kept}", clauses.join("; "))
 }
 
+/// The boundary a bootstrap names, checked before any sign-in starts, so a bad document costs no
+/// sign-in (`scoped-credentials` Requirement 3.8).
+fn requested_boundary(
+    params: &ProfileBootstrapParams,
+    credential: Option<&str>,
+) -> Result<Option<PolicyDocument>, RpcError> {
+    use credsd_core::rpc::ScopeDetail;
+    let Some(text) = &params.boundary_policy else {
+        return Ok(None);
+    };
+    let scopable = matches!(
+        params.provider,
+        ProviderParams::AwsIdcSso(_)
+            | ProviderParams::AwsIamUser(_)
+            | ProviderParams::AwsRolesAnywhere(_)
+            | ProviderParams::AwsWebIdentity(_)
+            | ProviderParams::AwsLogin(_)
+    );
+    if !scopable {
+        return Err(RpcError::scope(
+            DomainCode::ScopeUnsupportedSource,
+            "only AWS session credentials can carry a boundary. No sign-in was started.",
+            ScopeDetail::default(),
+            "bootstrap without a boundary policy",
+        ));
+    }
+    let name = credential.unwrap_or("the credential");
+    PolicyDocument::parse(&text.0).map(Some).map_err(|refusal| {
+        RpcError::scope(
+            DomainCode::ValidationError,
+            format!("policy for '{name}' {refusal}. No sign-in was started."),
+            ScopeDetail {
+                reason: Some(refusal.reason()),
+                layer: Some("boundary"),
+                digest: None,
+            },
+            refusal.remediation(),
+        )
+    })
+}
+
+/// The challenge clause for a bootstrap whose `requested` boundary replaces a different stored
+/// one, or `None`. Naming one where none is stored is not a replacement, since a first boundary
+/// can only narrow; naming none keeps the stored one (`scoped-credentials` Requirement 2.8).
+fn boundary_change(
+    files: &TomlFiles,
+    credential: &str,
+    requested: Option<&PolicyDocument>,
+) -> Option<String> {
+    let requested = requested?;
+    let stored = std::str::from_utf8(&files.credentials)
+        .ok()
+        .and_then(|text| credsd_core::config::credentials::parse_tagged(text).ok())
+        .and_then(|entries| entries.get(credential).and_then(|e| e.boundary()))?;
+    let old = match stored {
+        Ok(doc) if &doc == requested => return None,
+        Ok(doc) => doc.digest(),
+        Err(_) => "an invalid policy".to_owned(),
+    };
+    let shown = requested
+        .pretty()
+        .lines()
+        .map(|line| format!("  {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!(
+        "; change boundary_policy from {old} to {}\n{shown}",
+        requested.digest()
+    ))
+}
+
+/// The base session a bootstrap trial runs on. `None` only when the source cannot produce one
+/// without a person, which is the one case a boundary is stored unverified (3.5). A renewal that
+/// could have produced one and failed fails the bootstrap instead, storing nothing, so a check
+/// that was possible is never skipped as if it were not.
+fn staged_base(
+    credential: &str,
+    renewed: credsd_core::error::Result<crate::providers::Renewed>,
+) -> Result<Option<credsd_core::credentials::Credentials>, RpcError> {
+    match renewed {
+        Ok(crate::providers::Renewed::Ready(creds)) => Ok(Some(creds)),
+        Ok(crate::providers::Renewed::ReauthRequired(_)) => Ok(None),
+        Err(e) => Err(RpcError::scope(
+            DomainCode::ProviderUnavailable,
+            format!(
+                "could not get a session for '{credential}' to try its boundary on: {}. Nothing \
+                 was stored.",
+                e.detail()
+            ),
+            credsd_core::rpc::ScopeDetail {
+                reason: None,
+                layer: Some("boundary"),
+                digest: None,
+            },
+            "try the bootstrap again later",
+        )),
+    }
+}
+
+/// Try `boundary` on the session the sign-in just produced, before anything is stored
+/// (`scoped-credentials` Requirement 3.8). The session is minted from the staged material, which
+/// nothing else can read; a source whose session needs a person again is stored unverified.
+async fn try_boundary(
+    uid: u32,
+    credential: &str,
+    staged: &Staged,
+    staging: &Staging,
+    boundary: &PolicyDocument,
+    daemon: &Daemon,
+) -> Result<credsd_core::rpc::BoundarySetResult, RpcError> {
+    let region = staged.source.scope_region().ok_or_else(|| {
+        RpcError::domain(DomainCode::Internal, "a scopable provider staged no region")
+    })?;
+    let provider = crate::credential_store::build_provider(
+        credential,
+        &staged.source,
+        &daemon.encryption,
+        staging.path().to_path_buf(),
+    );
+    let base = match provider.as_ref().and_then(|p| p.renewer()) {
+        Some(renewer) => staged_base(credential, renewer.renew().await)?,
+        None => None,
+    };
+    let endpoint = daemon
+        .caller_state(uid)
+        .store
+        .sts_endpoint()
+        .map(str::to_owned);
+    let trial = crate::server::boundary::trial_on(
+        base.as_ref(),
+        credential,
+        boundary,
+        &region,
+        endpoint.as_deref(),
+    )
+    .await?;
+    Ok(credsd_core::rpc::BoundarySetResult {
+        credential: credential.to_owned(),
+        digest: boundary.digest(),
+        changed: true,
+        verified: trial.verified,
+        allows_further_scoping: trial.allows_further_scoping,
+    })
+}
+
 /// The challenge's description (Requirement 4.1): what would be replaced, never the new secret.
 fn describe_overwrite(
     reason: &Overwrite,
@@ -1988,6 +2189,7 @@ fn seal_import_batch(
                     // positive (persist fails before touching disk) only forces a harmless reload.
                     *wrote = true;
                     let staged = Staged {
+                        boundary: None,
                         source: CredentialSource::AwsIamUser(config.clone()),
                         identity_type,
                         allowed_roles: None,
@@ -2186,6 +2388,7 @@ async fn bootstrap_sso(
 
     Ok((
         Staged {
+            boundary: None,
             source: CredentialSource::AwsIdcSso(config),
             identity_type,
             allowed_roles: params.allowed_roles.clone(),
@@ -2297,6 +2500,7 @@ fn bootstrap_iam_user(
     )
     .map_err(|e| RpcError::domain(DomainCode::Internal, e.to_string()))?;
     Ok(Staged {
+        boundary: None,
         source: CredentialSource::AwsIamUser(config),
         identity_type,
         allowed_roles: None,
@@ -2392,6 +2596,7 @@ async fn bootstrap_aws_web_identity(
 
     let identity_type = parse_identity_type(params.identity_type.as_deref())?;
     Ok(Staged {
+        boundary: None,
         source: CredentialSource::AwsWebIdentity(config),
         identity_type,
         allowed_roles: None,
@@ -2457,6 +2662,7 @@ async fn bootstrap_aws_login(
         .map_err(|e| RpcError::domain(DomainCode::ProviderUnavailable, e.to_string()))?;
     Ok((
         Staged {
+            boundary: None,
             source: CredentialSource::AwsLogin(config),
             identity_type,
             allowed_roles: None,
@@ -2590,6 +2796,7 @@ fn bootstrap_jwt(
         identity_type: identity_type.unwrap_or_default(),
     };
     Ok(Staged {
+        boundary: None,
         source: CredentialSource::Jwt(config),
         identity_type,
         allowed_roles: None,
@@ -2625,6 +2832,7 @@ pub(crate) fn bootstrap_static_secret(
         identity_type: identity_type.unwrap_or_default(),
     };
     Ok(Staged {
+        boundary: None,
         source: CredentialSource::StaticSecret(config),
         identity_type,
         allowed_roles: None,
@@ -2662,6 +2870,7 @@ fn bootstrap_ra(
         identity_type: identity_type.unwrap_or_default(),
     };
     Ok(Staged {
+        boundary: None,
         source: CredentialSource::AwsRolesAnywhere(config),
         identity_type,
         allowed_roles: None,
@@ -2708,6 +2917,7 @@ fn bootstrap_oauth(
         identity_type: identity_type.unwrap_or_default(),
     };
     Ok(Staged {
+        boundary: None,
         source: CredentialSource::Oauth(config),
         identity_type,
         allowed_roles: None,
@@ -2731,6 +2941,7 @@ fn bootstrap_jwt_bearer(
     credsd_core::providers::jwt_bearer::persist_assertion(&daemon.encryption, data_dir, &assertion)
         .map_err(|e| RpcError::domain(DomainCode::ProviderUnavailable, e.to_string()))?;
     Ok(Staged {
+        boundary: None,
         source: CredentialSource::JwtBearer(config),
         identity_type,
         allowed_roles: None,
@@ -3052,6 +3263,7 @@ fn write_caller_state_locked(
         credential,
         &source,
         tags,
+        staged.boundary.as_ref(),
     )
     .map_err(|e| RpcError::domain(DomainCode::Internal, e.to_string()))?;
     // Re-seal credentials snapshot from the bytes just written (credentials before config —
@@ -4613,6 +4825,7 @@ mod tests {
             let kind = staged.type_name();
 
             let kept = Staged {
+                boundary: None,
                 source: staged.clone(),
                 identity_type: None,
                 allowed_roles: None,
@@ -4637,6 +4850,7 @@ mod tests {
             );
 
             let named = Staged {
+                boundary: None,
                 source: staged,
                 identity_type: Some(IdentityType::Human),
                 allowed_roles: None,
@@ -4834,5 +5048,34 @@ mod tests {
             .expect_err("a target whose parent is missing must not install");
         let shown = err.to_string();
         assert_eq!(credsd_core::error::prefixes(&shown), 1, "{shown}");
+    }
+
+    /// `scoped-credentials` 3.5 and 3.8: only a source that cannot make a session without a person
+    /// stores its boundary unverified; a renewal that failed this time fails the bootstrap.
+    #[test]
+    fn a_failed_staged_renewal_fails_the_bootstrap_and_only_reauth_is_unverified() {
+        let failed = staged_base(
+            "agent",
+            Err(credsd_core::error::DaemonError::provider(
+                "network unreachable",
+            )),
+        )
+        .expect_err("a check that was possible is not skipped");
+        assert_eq!(failed.domain_code(), Some(DomainCode::ProviderUnavailable));
+        assert!(
+            failed.message.contains("Nothing was stored"),
+            "{}",
+            failed.message
+        );
+        let person = staged_base(
+            "agent",
+            Ok(crate::providers::Renewed::ReauthRequired(
+                crate::providers::ReauthInput::Code {
+                    label: "MFA code".into(),
+                },
+            )),
+        )
+        .expect("no session to try it on is not an error");
+        assert!(person.is_none());
     }
 }

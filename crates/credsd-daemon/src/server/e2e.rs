@@ -135,6 +135,7 @@ impl Harness {
 
     async fn bootstrap_jwt(&self, env: &str, jwt: &str, env_var: Option<&str>) -> OkResult {
         let params = ProfileBootstrapParams {
+            boundary_policy: None,
             tags: None,
             credential: Some(env.to_owned()),
             name_prefix: None,
@@ -155,6 +156,7 @@ impl Harness {
     /// the only way to hold a login open from a test without standing up an IdP.
     async fn bootstrap_iam_user_with_mfa(&self, env: &str) -> OkResult {
         let params = ProfileBootstrapParams {
+            boundary_policy: None,
             tags: None,
             credential: Some(env.to_owned()),
             name_prefix: None,
@@ -180,6 +182,7 @@ impl Harness {
         expires_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> OkResult {
         let params = ProfileBootstrapParams {
+            boundary_policy: None,
             tags: None,
             credential: Some(env.to_owned()),
             name_prefix: None,
@@ -206,6 +209,7 @@ impl Harness {
         secret: &str,
     ) -> credsd_core::error::Result<OkResult> {
         let params = ProfileBootstrapParams {
+            boundary_policy: None,
             tags: None,
             credential: Some(credential.unwrap_or(env).to_owned()),
             name_prefix: None,
@@ -629,6 +633,7 @@ async fn changing_the_allowed_roles_needs_presence_for_exactly_that_list() {
     let h = Harness::start().await;
     h.bootstrap_static_secret("acme", "sk-original", None).await;
     let sso = |allowed: &[(&str, &str)]| ProfileBootstrapParams {
+        boundary_policy: None,
         tags: None,
         credential: Some("acme".to_owned()),
         name_prefix: None,
@@ -706,8 +711,8 @@ async fn an_approval_lapses_when_the_records_it_described_change() {
 }
 
 /// Creating a credential creates only the credential (credential-retrieval-api Requirement 16):
-/// no `config.toml` is written, the credential is listed and served by name, and an
-/// environment-addressed request for the same name is refused (credential-only-addressing 4.2).
+/// no `config.toml` is written, and the credential is listed and served by name, under either
+/// `credential` or its deprecated spelling `environment` (credential-only-addressing 4.2).
 #[tokio::test]
 async fn a_bootstrap_creates_the_credential_and_no_environment() {
     let h = Harness::start().await;
@@ -721,11 +726,28 @@ async fn a_bootstrap_creates_the_credential_and_no_environment() {
         token_of(&h.get("solo").await.expect("get by name")),
         "sk-solo"
     );
-    let refused = h
-        .get_in_env("solo")
+    assert_eq!(
+        token_of(
+            &h.get_in_env("solo")
+                .await
+                .expect("get by the environment alias")
+        ),
+        "sk-solo"
+    );
+    let aliased: credsd_core::rpc::ListResult = h
+        .call(
+            credsd_core::rpc::METHOD_CREDENTIAL_LIST,
+            &credsd_core::rpc::ListParams {
+                environment: Some("solo".into()),
+                ..Default::default()
+            },
+            "list",
+        )
         .await
-        .expect_err("an environment-addressed request is refused");
-    assert!(refused.to_string().contains("environment"), "{refused}");
+        .expect("list by the environment alias");
+    assert_eq!(aliased.credentials.len(), 1);
+    assert_eq!(aliased.credentials[0].credential, "solo");
+    assert_eq!(aliased.credentials[0].environment, None);
     let listed: credsd_core::rpc::ListResult = h
         .call(
             credsd_core::rpc::METHOD_CREDENTIAL_LIST,
@@ -773,6 +795,7 @@ async fn tagged_rows(
 /// A static-secret bootstrap of `credential` carrying `tags` on the wire.
 async fn bootstrap_tagged(h: &Harness, credential: &str, tags: serde_json::Value) {
     let mut params = serde_json::to_value(ProfileBootstrapParams {
+        boundary_policy: None,
         tags: None,
         credential: Some(credential.to_owned()),
         name_prefix: None,
@@ -983,6 +1006,7 @@ async fn tag_edits_merge_and_bootstrap_tags_replace() {
     );
 
     let mut params = serde_json::to_value(ProfileBootstrapParams {
+        boundary_policy: None,
         tags: None,
         credential: Some("pay".to_owned()),
         name_prefix: None,
@@ -1169,6 +1193,7 @@ async fn bootstrap_disclosure_names_an_identity_type_rewrite_to_the_credential()
         .await; // identity_type: automation
 
     let params = ProfileBootstrapParams {
+        boundary_policy: None,
         tags: None,
         credential: Some("shared".to_owned()),
         name_prefix: None,
@@ -1236,6 +1261,7 @@ async fn a_repeat_bootstrap_naming_no_identity_type_keeps_the_credential_s_tier(
     h.bootstrap_static_secret("tier", "sk-original", None).await; // identity_type: automation
 
     let params = ProfileBootstrapParams {
+        boundary_policy: None,
         tags: None,
         credential: Some("tier".to_owned()),
         name_prefix: None,
@@ -1281,6 +1307,7 @@ async fn bootstrap_over_an_unloadable_config_raises_no_challenge_that_omits_a_re
     std::fs::write(&config_path, "[environments.shared\n").expect("corrupt config");
 
     let params = ProfileBootstrapParams {
+        boundary_policy: None,
         tags: None,
         credential: Some("intruder".to_owned()),
         name_prefix: None,
@@ -1316,6 +1343,7 @@ async fn a_secret_past_its_declared_expiry_is_refused_at_bootstrap_and_saves_not
     let h = Harness::start().await;
     let past = chrono::Utc::now() - chrono::TimeDelta::minutes(1);
     let params = ProfileBootstrapParams {
+        boundary_policy: None,
         tags: None,
         credential: Some("stale".to_owned()),
         name_prefix: None,
@@ -1382,6 +1410,7 @@ async fn bootstrapping_a_new_jwt_replaces_what_get_serves() {
     assert_ne!(first, second);
     // Replacing an existing credential is gated; approve it and re-send, as `creds` does.
     let params = ProfileBootstrapParams {
+        boundary_policy: None,
         tags: None,
         credential: Some("gh".to_owned()),
         name_prefix: None,
@@ -1574,6 +1603,7 @@ async fn disconnecting_mid_bootstrap_releases_the_uid_login_claim() {
         Id::Number(1.into()),
         METHOD_CREDENTIAL_BOOTSTRAP,
         &ProfileBootstrapParams {
+            boundary_policy: None,
             tags: None,
             credential: Some("aws-login-stall".to_owned()),
             name_prefix: None,
@@ -1646,6 +1676,7 @@ async fn disconnecting_mid_bootstrap_releases_the_uid_login_claim() {
 async fn a_jwt_with_no_readable_expiry_is_refused_at_bootstrap() {
     let h = Harness::start().await;
     let params = ProfileBootstrapParams {
+        boundary_policy: None,
         tags: None,
         credential: Some("bad".to_owned()),
         name_prefix: None,
@@ -2669,6 +2700,7 @@ async fn an_aws_login_resign_in_is_gated_only_when_the_identity_changes() {
         kind: "aws-login",
     };
     let staged = Staged {
+        boundary: None,
         source: source(IdentityType::Human),
         identity_type: Some(IdentityType::Human),
         allowed_roles: None,
@@ -2937,6 +2969,7 @@ async fn commit_sso_as(
         gate,
         staging,
         &Staged {
+            boundary: None,
             source: credsd_core::config::credentials::CredentialSource::AwsIdcSso(config),
             identity_type: Some(identity_type),
             allowed_roles: named_allowed_roles,
@@ -3320,6 +3353,7 @@ async fn an_sso_replace_is_named_by_its_source_type_beside_its_clauses() {
     .expect("a first bootstrap writes over nothing");
 
     let params = ProfileBootstrapParams {
+        boundary_policy: None,
         tags: None,
         credential: Some("sso".to_owned()),
         name_prefix: None,
@@ -3359,6 +3393,7 @@ async fn an_sso_replace_is_named_by_its_source_type_beside_its_clauses() {
 async fn an_sso_account_without_a_role_never_reaches_a_device_flow() {
     let h = Harness::start().await;
     let params = ProfileBootstrapParams {
+        boundary_policy: None,
         tags: None,
         credential: Some("half".to_owned()),
         name_prefix: None,
@@ -3957,6 +3992,27 @@ async fn every_write_path_refuses_while_its_records_are_in_drift() {
                 .await
             }
             Method::RequestApprove => h.approve_as_root(&pending.id).await,
+            Method::BoundarySet => {
+                h.call(
+                    credsd_core::rpc::METHOD_BOUNDARY_SET,
+                    &credsd_core::rpc::BoundarySetParams {
+                        credential: "tier".to_owned(),
+                        policy: credsd_core::rpc::Scope(BOUNDARY_A.to_owned()),
+                    },
+                    "tier",
+                )
+                .await
+            }
+            Method::BoundaryUnset => {
+                h.call(
+                    credsd_core::rpc::METHOD_BOUNDARY_UNSET,
+                    &credsd_core::rpc::BoundaryParams {
+                        credential: "tier".to_owned(),
+                    },
+                    "tier",
+                )
+                .await
+            }
             other => panic!("{other:?} is classified as writing but not driven here"),
         };
 
@@ -4085,6 +4141,7 @@ async fn an_empty_secret_is_refused_at_bootstrap_and_saves_nothing() {
     let h = Harness::start().await;
 
     let static_secret = ProfileBootstrapParams {
+        boundary_policy: None,
         tags: None,
         credential: Some("empty-static".to_owned()),
         name_prefix: None,
@@ -4107,6 +4164,7 @@ async fn an_empty_secret_is_refused_at_bootstrap_and_saves_nothing() {
         .expect_err("a refused bootstrap leaves nothing to serve");
 
     let oauth = ProfileBootstrapParams {
+        boundary_policy: None,
         tags: None,
         credential: Some("empty-oauth".to_owned()),
         name_prefix: None,
@@ -4128,4 +4186,345 @@ async fn an_empty_secret_is_refused_at_bootstrap_and_saves_nothing() {
     h.get("empty-oauth")
         .await
         .expect_err("a refused bootstrap leaves nothing to serve");
+}
+
+const BOUNDARY_A: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#;
+const BOUNDARY_B: &str =
+    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#;
+
+impl Harness {
+    async fn boundary_set(
+        &self,
+        credential: &str,
+        policy: &str,
+    ) -> credsd_core::error::Result<credsd_core::rpc::BoundarySetResult> {
+        self.call(
+            credsd_core::rpc::METHOD_BOUNDARY_SET,
+            &credsd_core::rpc::BoundarySetParams {
+                credential: credential.to_owned(),
+                policy: credsd_core::rpc::Scope(policy.to_owned()),
+            },
+            credential,
+        )
+        .await
+    }
+
+    async fn boundary_unset(
+        &self,
+        credential: &str,
+    ) -> credsd_core::error::Result<credsd_core::rpc::BoundaryUnsetResult> {
+        self.call(
+            credsd_core::rpc::METHOD_BOUNDARY_UNSET,
+            &credsd_core::rpc::BoundaryParams {
+                credential: credential.to_owned(),
+            },
+            credential,
+        )
+        .await
+    }
+
+    async fn boundary_get(&self, credential: &str) -> credsd_core::rpc::BoundaryGetResult {
+        self.call(
+            credsd_core::rpc::METHOD_BOUNDARY_GET,
+            &credsd_core::rpc::BoundaryParams {
+                credential: credential.to_owned(),
+            },
+            credential,
+        )
+        .await
+        .expect("boundary/get")
+    }
+}
+
+fn digest_of(text: &str) -> String {
+    credsd_core::policy::PolicyDocument::parse(text)
+        .expect("valid")
+        .digest()
+}
+
+/// `scoped-credentials` Requirements 3.1-3.5: a first boundary is ungated and stored unverified
+/// when there is no base session, the same one again changes nothing, a different one and a
+/// removal are gated, and each takes effect only once approved.
+#[tokio::test]
+async fn a_boundary_is_set_freely_and_replaced_or_removed_only_with_approval() {
+    let h = Harness::start().await;
+    h.bootstrap_iam_user_with_mfa("agent").await;
+
+    let set = h
+        .boundary_set("agent", BOUNDARY_A)
+        .await
+        .expect("first set is ungated");
+    assert!(set.changed && !set.verified, "{set:?}");
+    assert_eq!(set.digest, digest_of(BOUNDARY_A));
+    let shown = h.boundary_get("agent").await;
+    assert_eq!(shown.digest.as_deref(), Some(set.digest.as_str()));
+    assert!(shown
+        .policy
+        .expect("policy")
+        .contains("\"Action\": \"s3:GetObject\""));
+
+    let pretty = serde_json::to_string_pretty(
+        &serde_json::from_str::<serde_json::Value>(BOUNDARY_A).expect("json"),
+    )
+    .expect("pretty");
+    let same = h.boundary_set("agent", &pretty).await.expect("same policy");
+    assert!(!same.changed, "whitespace never makes a different policy");
+
+    let replace = challenge_of(
+        h.boundary_set("agent", BOUNDARY_B)
+            .await
+            .map(|_| OkResult {}),
+    );
+    assert!(
+        replace.description.contains(&digest_of(BOUNDARY_A))
+            && replace.description.contains(&digest_of(BOUNDARY_B))
+            && replace.description.contains("\"Action\": \"s3:*\"")
+            && replace.description.contains("not verified with AWS"),
+        "the approver sees both digests, the new document, and the trial's outcome: {}",
+        replace.description
+    );
+    assert_eq!(
+        h.boundary_get("agent").await.digest,
+        Some(digest_of(BOUNDARY_A)),
+        "nothing changes until approved"
+    );
+    h.approve_as_root(&replace.id)
+        .await
+        .expect("approve replace");
+    assert_eq!(
+        h.boundary_get("agent").await.digest,
+        Some(digest_of(BOUNDARY_B))
+    );
+
+    let removal = challenge_of(h.boundary_unset("agent").await.map(|_| OkResult {}));
+    assert!(
+        removal
+            .description
+            .contains("carry every permission of the IAM user")
+            && removal.description.contains("\"Action\": \"s3:*\""),
+        "the approver sees the document and what removal means: {}",
+        removal.description
+    );
+    h.approve_as_root(&removal.id)
+        .await
+        .expect("approve removal");
+    let gone = h.boundary_get("agent").await;
+    assert_eq!((gone.policy, gone.digest), (None, None));
+    let again = h
+        .boundary_unset("agent")
+        .await
+        .expect("nothing to remove is ungated");
+    assert!(!again.removed);
+}
+
+/// Requirement 3.7: whether a set is first is decided under the write lock, so of two
+/// concurrent first sets exactly one lands ungated and the other is a gated replace.
+#[tokio::test]
+async fn of_two_racing_first_boundaries_one_lands_and_the_other_needs_approval() {
+    let h = Harness::start().await;
+    h.bootstrap_iam_user_with_mfa("agent").await;
+    let (a, b) = tokio::join!(
+        h.boundary_set("agent", BOUNDARY_A),
+        h.boundary_set("agent", BOUNDARY_B)
+    );
+    let landed = [&a, &b].iter().filter(|r| r.is_ok()).count();
+    assert_eq!(landed, 1, "one lands: {a:?} {b:?}");
+    let gated = [a, b]
+        .into_iter()
+        .filter(|r| matches!(r, Err(credsd_core::error::DaemonError::ApprovalRequired(_))))
+        .count();
+    assert_eq!(gated, 1, "the other is a replace");
+}
+
+/// Requirements 2.2 and 2.8: a source that cannot be scoped refuses a boundary, and a re-bootstrap
+/// that names none keeps the stored one.
+#[tokio::test]
+async fn a_boundary_is_refused_off_aws_and_survives_a_re_bootstrap() {
+    let h = Harness::start().await;
+    h.bootstrap_static_secret("tier", "sk-value", None).await;
+    let refused = h
+        .boundary_set("tier", BOUNDARY_A)
+        .await
+        .expect_err("static-secret cannot be scoped");
+    assert!(
+        refused.to_string().contains("only AWS session credentials"),
+        "{refused}"
+    );
+
+    h.bootstrap_iam_user_with_mfa("agent").await;
+    h.boundary_set("agent", BOUNDARY_A).await.expect("set");
+    let params = ProfileBootstrapParams {
+        boundary_policy: None,
+        tags: None,
+        credential: Some("agent".to_owned()),
+        name_prefix: None,
+        request_id: None,
+        provider: ProviderParams::AwsIamUser(ProviderParamsIamUser {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_owned(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned(),
+            region: "us-east-1".to_owned(),
+            duration_seconds: None,
+            mfa_serial: Some("arn:aws:iam::111111111111:mfa/example".to_owned()),
+            identity_type: Some("human".to_owned()),
+        }),
+    };
+    let rebootstrap = h.call::<_, serde_json::Value>(METHOD_CREDENTIAL_BOOTSTRAP, &params, "agent");
+    match rebootstrap.await {
+        Ok(_) => {}
+        Err(credsd_core::error::DaemonError::ApprovalRequired(challenge)) => {
+            h.approve_as_root(&challenge.id).await.expect("approve");
+            h.bootstrap_iam_user_with_mfa("agent").await;
+        }
+        Err(e) => panic!("re-bootstrap: {e}"),
+    }
+    assert_eq!(
+        h.boundary_get("agent").await.digest,
+        Some(digest_of(BOUNDARY_A))
+    );
+}
+
+/// Requirement 1.2 through the socket: a document the daemon refuses names the check, stores
+/// nothing, and reaches no STS.
+#[tokio::test]
+async fn a_bad_boundary_document_is_refused_before_anything_is_written() {
+    let h = Harness::start().await;
+    h.bootstrap_iam_user_with_mfa("agent").await;
+    let refused = h
+        .boundary_set("agent", r#"{"Effect":"Deny","Effect":"Allow"}"#)
+        .await
+        .expect_err("duplicate key");
+    assert!(
+        refused.to_string().contains("repeats the key \"Effect\""),
+        "{refused}"
+    );
+    assert_eq!(h.boundary_get("agent").await.digest, None);
+}
+
+fn mfa_iam_user(credential: &str, boundary: Option<&str>) -> ProfileBootstrapParams {
+    ProfileBootstrapParams {
+        boundary_policy: boundary.map(|b| credsd_core::rpc::Scope(b.to_owned())),
+        tags: None,
+        credential: Some(credential.to_owned()),
+        name_prefix: None,
+        request_id: None,
+        provider: ProviderParams::AwsIamUser(ProviderParamsIamUser {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_owned(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned(),
+            region: "us-east-1".to_owned(),
+            duration_seconds: None,
+            mfa_serial: Some("arn:aws:iam::111111111111:mfa/example".to_owned()),
+            identity_type: Some("human".to_owned()),
+        }),
+    }
+}
+
+/// `scoped-credentials` Requirements 2.7 and 3.8: a bootstrap that names a boundary stores it with
+/// the credential, unverified when the new sign-in leaves no unattended session to try it on.
+#[tokio::test]
+async fn a_bootstrap_stores_the_boundary_it_names() {
+    let h = Harness::start().await;
+    let result: credsd_core::rpc::BootstrapResult = h
+        .call(
+            METHOD_CREDENTIAL_BOOTSTRAP,
+            &mfa_iam_user("agent", Some(BOUNDARY_A)),
+            "agent",
+        )
+        .await
+        .expect("bootstrap");
+    let boundary = result.boundary.expect("the outcome is reported");
+    assert_eq!(boundary.digest, digest_of(BOUNDARY_A));
+    assert!(
+        !boundary.verified,
+        "an MFA key has no unattended session to try it on"
+    );
+    assert_eq!(
+        h.boundary_get("agent").await.digest,
+        Some(digest_of(BOUNDARY_A))
+    );
+}
+
+/// Requirement 3.8's first stage: a bad document, or a source that cannot carry a boundary, is
+/// refused before any sign-in, and nothing is stored.
+#[tokio::test]
+async fn a_bootstrap_with_a_boundary_it_cannot_take_stores_nothing() {
+    let h = Harness::start().await;
+    let refused = h
+        .call::<_, serde_json::Value>(
+            METHOD_CREDENTIAL_BOOTSTRAP,
+            &mfa_iam_user("agent", Some(r#"{"Effect":"Deny","Effect":"Allow"}"#)),
+            "agent",
+        )
+        .await
+        .expect_err("duplicate key");
+    assert!(
+        refused.to_string().contains("No sign-in was started"),
+        "{refused}"
+    );
+    let missing = h
+        .call::<_, credsd_core::rpc::BoundaryGetResult>(
+            credsd_core::rpc::METHOD_BOUNDARY_GET,
+            &credsd_core::rpc::BoundaryParams {
+                credential: "agent".to_owned(),
+            },
+            "agent",
+        )
+        .await;
+    assert!(missing.is_err(), "no credential was created: {missing:?}");
+
+    let mut secret = ProfileBootstrapParams {
+        boundary_policy: Some(credsd_core::rpc::Scope(BOUNDARY_A.to_owned())),
+        tags: None,
+        credential: Some("tier".to_owned()),
+        name_prefix: None,
+        request_id: None,
+        provider: ProviderParams::StaticSecret(ProviderParamsStaticSecret {
+            secret: "sk".to_owned(),
+            env_var: None,
+            expires_at: None,
+            secret_source: Some("stdin".to_owned()),
+            identity_type: Some("automation".to_owned()),
+        }),
+    };
+    let refused = h
+        .call::<_, serde_json::Value>(METHOD_CREDENTIAL_BOOTSTRAP, &secret, "tier")
+        .await
+        .expect_err("static-secret cannot be scoped");
+    assert!(
+        refused.to_string().contains("only AWS session credentials"),
+        "{refused}"
+    );
+    secret.boundary_policy = None;
+    h.call::<_, serde_json::Value>(METHOD_CREDENTIAL_BOOTSTRAP, &secret, "tier")
+        .await
+        .expect("without the boundary it is created");
+}
+
+/// Requirement 2.8: a re-bootstrap naming a different boundary shows the change for approval.
+#[tokio::test]
+async fn a_re_bootstrap_that_replaces_the_boundary_shows_the_change() {
+    let h = Harness::start().await;
+    h.call::<_, serde_json::Value>(
+        METHOD_CREDENTIAL_BOOTSTRAP,
+        &mfa_iam_user("agent", Some(BOUNDARY_A)),
+        "agent",
+    )
+    .await
+    .expect("bootstrap");
+    let gated = h
+        .call::<_, serde_json::Value>(
+            METHOD_CREDENTIAL_BOOTSTRAP,
+            &mfa_iam_user("agent", Some(BOUNDARY_B)),
+            "agent",
+        )
+        .await;
+    let challenge = challenge_of(gated.map(|_| OkResult {}));
+    assert!(
+        challenge.description.contains(&format!(
+            "change boundary_policy from {} to {}",
+            digest_of(BOUNDARY_A),
+            digest_of(BOUNDARY_B)
+        )) && challenge.description.contains("\"Action\": \"s3:*\""),
+        "{}",
+        challenge.description
+    );
 }

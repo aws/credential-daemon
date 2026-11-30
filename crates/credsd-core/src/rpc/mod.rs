@@ -36,8 +36,9 @@ pub mod methods;
 pub mod uds;
 
 pub use methods::{
-    AccountInfo, BootstrapRespondParams, BootstrapResult, Claim, ConfigGetParams, ConfigGetResult,
-    ConfigSetParams, ConfigUnsetParams, CredentialEntry, CredentialLogoutParams,
+    AccountInfo, BootstrapRespondParams, BootstrapResult, BoundaryGetResult, BoundaryParams,
+    BoundarySetParams, BoundarySetResult, BoundaryUnsetResult, Claim, ConfigGetParams,
+    ConfigGetResult, ConfigSetParams, ConfigUnsetParams, CredentialEntry, CredentialLogoutParams,
     CredentialRemoveParams, CredentialResult, CredentialSourceType, CredentialSummary,
     CredentialTagParams, CredentialType, DescribeParams, EnvRemoveParams, GetBatchParams,
     GetBatchResult, GetParams, HealthResult, ImportOutcome, ImportParams, ImportProfile,
@@ -46,7 +47,8 @@ pub use methods::{
     ProviderParams, ProviderParamsAwsLogin, ProviderParamsAwsWebIdentity, ProviderParamsIamUser,
     ProviderParamsJwt, ProviderParamsJwtBearer, ProviderParamsOauth, ProviderParamsRa,
     ProviderParamsSso, ProviderParamsStaticSecret, RevalidateParams, Scope, SessionStatus,
-    METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_CONFIG_UNSET, METHOD_CREDENTIAL_BOOTSTRAP,
+    METHOD_BOUNDARY_GET, METHOD_BOUNDARY_SET, METHOD_BOUNDARY_UNSET, METHOD_CONFIG_GET,
+    METHOD_CONFIG_SET, METHOD_CONFIG_UNSET, METHOD_CREDENTIAL_BOOTSTRAP,
     METHOD_CREDENTIAL_BOOTSTRAP_RESPOND, METHOD_CREDENTIAL_GET, METHOD_CREDENTIAL_IMPORT,
     METHOD_CREDENTIAL_LIST, METHOD_CREDENTIAL_LOGIN, METHOD_CREDENTIAL_LOGOUT,
     METHOD_CREDENTIAL_REMOVE, METHOD_CREDENTIAL_TAG, METHOD_ENVIRONMENT_CREDENTIALS,
@@ -337,9 +339,28 @@ pub enum DomainCode {
     /// Requirement 10 AC 13). Resolved config decides it, not the request, so it is a domain
     /// refusal rather than invalid parameters.
     LogoutUnsupportedSource,
+    /// A param was well formed but its content failed a check; `data.reason` names the check
+    /// (`scoped-credentials` Requirement 1.2). General, not scope-specific. A param that is
+    /// missing or of the wrong type is invalid params (`-32602`) instead.
+    ValidationError,
+    /// STS refused a scope layer; `data.reason` and `data.layer` say why and where
+    /// (`scoped-credentials` Requirement 6.2). Nothing is served in place of the narrowed session.
+    ScopeDenied,
+    /// A boundary or a requested scope named a credential whose source does not produce a
+    /// temporary AWS session, so it cannot be narrowed (`scoped-credentials` Requirements 2.2,
+    /// 4.5). Never ignored.
+    ScopeUnsupportedSource,
     /// A domain code not recognised by this version.
     #[serde(other)]
     Unknown,
+}
+
+/// The optional fields of a [`RpcError::scope`] refusal.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScopeDetail<'a> {
+    pub reason: Option<&'a str>,
+    pub layer: Option<&'a str>,
+    pub digest: Option<&'a str>,
 }
 
 /// A JSON-RPC 2.0 notification (no `id` field): used for streaming progress during
@@ -471,6 +492,36 @@ impl RpcError {
             data.insert("remediation".into(), Value::String(remediation.into()));
         }
         error
+    }
+
+    /// A refusal of a policy or a scope layer (`scoped-credentials` Requirement 6.3): `reason`,
+    /// `layer` and `digest` are present when known, and `remediation` always is, since a client
+    /// presents the daemon's remediation rather than composing its own.
+    pub fn scope(
+        code: DomainCode,
+        message: impl Into<String>,
+        detail: ScopeDetail<'_>,
+        remediation: impl Into<String>,
+    ) -> Self {
+        let mut error = Self::domain(code, message);
+        if let Some(data) = error.data.as_mut() {
+            for (key, value) in [
+                ("reason", detail.reason),
+                ("layer", detail.layer),
+                ("digest", detail.digest),
+            ] {
+                if let Some(value) = value {
+                    data.insert(key.into(), Value::String(value.to_owned()));
+                }
+            }
+            data.insert("remediation".into(), Value::String(remediation.into()));
+        }
+        error
+    }
+
+    /// The `data.reason` of a refusal that carries one.
+    pub fn reason(&self) -> Option<&str> {
+        self.data.as_ref()?.get("reason")?.as_str()
     }
 
     /// One message for every not-found case, so they stay indistinguishable (Requirement 8.4).

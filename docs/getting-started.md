@@ -71,20 +71,19 @@ credsd status
 
 ## Path C: Linux
 
-Pick the archive for your distribution and architecture. The `-tpm` ones are the only builds
-that can use the TPM, and they need the tpm2-tss runtime libraries on the host (`tpm2-tss` on
-AL2023, `libtss2-dev` on Ubuntu):
+Pick the archive for your architecture. The `-tpm` ones are the only builds that can use the
+TPM, and they need the tpm2-tss runtime libraries on the host (`tpm2-tss` on AL2023,
+`libtss2-dev` on Ubuntu). [Choosing an archive](install.md#choosing-an-archive) has the full
+rule:
 
 | | x86_64 | aarch64 |
 |---|---|---|
-| Amazon Linux 2023 | `credsd-al2023-x64.tar.gz` | `credsd-al2023-aarch64.tar.gz` |
-| Amazon Linux 2023, TPM | `credsd-al2023-x64-tpm.tar.gz` | `credsd-al2023-aarch64-tpm.tar.gz` |
-| Ubuntu | `credsd-ubuntu-x64.tar.gz` | `credsd-ubuntu-aarch64.tar.gz` |
-| Ubuntu, TPM | `credsd-ubuntu-x64-tpm.tar.gz` | `credsd-ubuntu-aarch64-tpm.tar.gz` |
+| Plain | `credsd-linux-x64.tar.gz` | `credsd-linux-aarch64.tar.gz` |
+| TPM | `credsd-linux-x64-tpm.tar.gz` | `credsd-linux-aarch64-tpm.tar.gz` |
 
 ```bash
 base=https://github.com/aws/credential-daemon/releases/latest/download
-archive=credsd-ubuntu-x64-tpm.tar.gz
+archive=credsd-linux-x64-tpm.tar.gz
 
 curl -fLO "$base/$archive"
 curl -fLO "$base/$archive.sig"

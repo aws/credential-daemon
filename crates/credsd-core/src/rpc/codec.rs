@@ -341,7 +341,7 @@ mod tests {
         fn get_params_round_trip(
             environment in proptest::option::of(name_strategy()),
             credential in proptest::option::of(name_strategy()),
-            scope in proptest::option::of(any::<String>().prop_map(|s| Scope(Value::String(s)))),
+            scope in proptest::option::of(any::<String>().prop_map(Scope)),
             claim in proptest::option::of(Just(Claim::Agentic)),
             request_id in proptest::option::of(any::<String>()),
         ) {

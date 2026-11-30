@@ -233,6 +233,19 @@ pub fn canonical_credentials(
             if let (false, Some(object)) = (entry.tags.is_empty(), v.as_object_mut()) {
                 object.insert("tags".into(), serde_json::json!(entry.tags));
             }
+            // The boundary's normal form as a JSON value, so whitespace and key order in the file
+            // never decide drift and any change to its content does. A boundary that does not
+            // parse has no normal form: it contributes nothing and the entry is invalid instead
+            // (`drift-detection` Requirement 1.10).
+            let boundary = entry
+                .boundary_policy
+                .as_deref()
+                .and_then(|text| crate::policy::PolicyDocument::parse(text).ok());
+            if let (Some(doc), Some(object)) = (boundary, v.as_object_mut()) {
+                let value: serde_json::Value = serde_json::from_str(doc.normal_form())
+                    .map_err(|e| crate::error::DaemonError::config(e.to_string()))?;
+                object.insert("boundary_policy".into(), value);
+            }
             Ok::<_, crate::error::DaemonError>((name.as_str(), v))
         })
         .collect::<std::result::Result<_, _>>()?;

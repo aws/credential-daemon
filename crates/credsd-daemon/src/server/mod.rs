@@ -13,6 +13,7 @@
 pub mod activation;
 #[cfg(unix)]
 pub mod bootstrap;
+pub mod boundary;
 pub mod classify;
 pub mod dispatch;
 /// End-to-end tests over a real socket; see `e2e.rs`. Test-only, so it is not compiled into

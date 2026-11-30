@@ -32,6 +32,8 @@ The list is fixed in the daemon. No configuration adds to it or removes from it.
 | `creds bootstrap` | it would change an existing credential's stored settings or its source, or — for `aws-login` — sign in as a different account or role even when no setting moves. A repeat `aws-idc-sso` bootstrap that changes none of them is a re-authentication and goes through |
 | `creds import` | it would replace sealed material a removed credential left behind |
 | `creds remove --credential` | always |
+| `creds boundary set` | it would replace a different boundary. Adding a first boundary only narrows, so it needs none; setting the same one changes nothing |
+| `creds boundary unset` | the credential has a boundary. The request shows it and says sessions will carry every permission of the role |
 | `creds revalidate` | a file has drifted, a file has been deleted, or the integrity record will not open |
 | `creds presence enroll` | always, and only `sudo` can approve it |
 

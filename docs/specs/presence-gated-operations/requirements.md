@@ -168,6 +168,8 @@ relax which operations need presence.
      | `credential/remove` | credential or security | always |
      | `credential/logout` | sign-in output | never |
      | `credential/tag` | metadata | never |
+     | `boundary/set` | credential or security | the credential has a boundary policy whose normal form differs from the one being set (`scoped-credentials` Requirement 3.2) |
+     | `boundary/unset` | credential or security | the credential has a boundary policy |
      | `environment/remove` | credential or security | always |
      | `presence/enroll` | credential or security | always |
 
@@ -192,11 +194,29 @@ relax which operations need presence.
      Requirement 17 AC 11), and adding one SHALL trigger a re-examination of this exemption. The
      exemption SHALL NOT depend on `identity.enc`.
 
+     A first boundary policy is the second exception. `boundary/set` on a credential that has no
+     boundary, or a bootstrap that names one where none is stored (`scoped-credentials`
+     Requirement 2.8), changes security configuration, but only by adding a scope layer, and a
+     scope layer can only remove permissions. Whether a set is first is decided under the write
+     lock that performs it (`scoped-credentials` Requirement 3.7), so a first set that loses a
+     race is a replace. An approver would be agreeing to a narrowing that a same-uid
+     caller already gets, per request, from `credential/get`'s ungated `scope`. Replacing a
+     boundary is gated, because the daemon cannot prove that one policy is narrower than another,
+     and removing one is gated, because removal can only widen.
+
 1.8. A configuration key whose absence is read as a more privileged value than some value it can
      hold SHALL NOT be unsettable: the daemon SHALL refuse `config/unset` of such a key outright,
      without raising a challenge, because no approval would make the resulting escalation safe to
      grant. `identity_type` is such a key: an absent `identity_type` reads as `Human`, the most
      privileged tier.
+
+     A credential's boundary policy is not such a key, and its removal SHALL be permitted under
+     the gate of 1.7. The rule above is for a key whose absence is read as a privileged *value*,
+     so that unsetting it escalates by a default the approver never sees. A boundary's absence is
+     not read as a value: it means the credential has no boundary, and the challenge for
+     `boundary/unset` says so in words, naming the policy removed and stating that sessions will
+     carry every permission of the role (`scoped-credentials` Requirement 3.3). What is approved
+     is the escalation itself, stated, not a default standing in for it.
 
 ### Requirement 2: A salvageable denial becomes a pending operation and a challenge
 

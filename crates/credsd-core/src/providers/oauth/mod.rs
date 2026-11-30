@@ -166,6 +166,19 @@ impl AwsWebIdentityProvider {
             .seal_to_file(&self.data_dir.join(TOKEN_FILE), &json)
     }
 
+    /// Drop the refresh token a refresh just spent and ask for a browser login. Either the AS
+    /// rejected it or it rotated it while minting no id_token STS accepts, so presenting it again
+    /// is a wasted call, and at an AS that detects reuse (RFC 9700 4.14.2) it revokes the grant.
+    /// With none on disk, the next renew asks for the login without a request. A failed save
+    /// still asks for the login; the token stays on disk and is presented again next time.
+    fn spend_refresh_token(&self, mut cached: CachedOAuthToken) -> Renewed {
+        cached.refresh_token.zeroize();
+        if let Err(e) = self.persist_token(&cached) {
+            warn!(credential = %self.credential_name, error = %escape_log(&e), "spent OAuth refresh token not cleared");
+        }
+        Renewed::ReauthRequired(ReauthInput::Browser)
+    }
+
     fn load_token(&self) -> Result<CachedOAuthToken> {
         let plaintext = self
             .encryption
@@ -452,7 +465,7 @@ impl Renewer for AwsWebIdentityProvider {
                             credential = %self.credential_name,
                             "refresh returned no new id_token and the stored one has expired — re-auth required"
                         );
-                        return Ok(Renewed::ReauthRequired(ReauthInput::Browser));
+                        return Ok(self.spend_refresh_token(cached));
                     }
                     self.persist_token(&new)?;
                     // `Option::insert` hands back a reference with the Option's lifetime, so the
@@ -461,7 +474,7 @@ impl Renewer for AwsWebIdentityProvider {
                 }
                 Err(token::TokenError::Terminal(m)) => {
                     warn!(credential = %self.credential_name, reason = %escape_log(&m), "OAuth refresh token spent — re-auth required");
-                    return Ok(Renewed::ReauthRequired(ReauthInput::Browser));
+                    return Ok(self.spend_refresh_token(cached));
                 }
                 Err(token::TokenError::Transient(m)) => {
                     return Err(DaemonError::provider(format!(
@@ -845,6 +858,66 @@ scopes = ["openid"]
         let back = p.load_token().unwrap();
         assert_eq!(back.web_identity_token(), jwt.as_str());
         assert!(back.refresh_token.is_none());
+    }
+
+    /// A refresh that ends in a browser re-auth spends the refresh token: a rejection kills it, and
+    /// a success with no new id_token rotates it while minting nothing STS accepts. Presenting it
+    /// again on the next renew is a wasted call at best, and at an AS that detects refresh-token
+    /// reuse (RFC 9700 4.14.2) it revokes the grant. Each response is answered once (`expect(1)`),
+    /// and every renew after it must ask for a browser login without another request.
+    #[tokio::test]
+    async fn a_refresh_that_needs_reauth_is_not_presented_again() {
+        let responses = [
+            (
+                400,
+                r#"{"error":"invalid_grant","error_description":"revoked"}"#,
+            ),
+            (
+                200,
+                r#"{"access_token":"at2","refresh_token":"rt2","expires_in":3600}"#,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (status, body) in responses {
+            let mut server = mockito::Server::new_async().await;
+            let mock = server
+                .mock("POST", "/token")
+                .with_status(status)
+                .with_body(body)
+                .expect(1)
+                .create_async()
+                .await;
+            let mut config = cfg();
+            config.token_endpoint = Some(format!("{}/token", server.url()));
+            let (mut p, _d) = provider(config);
+            p.http = reqwest::Client::new();
+            p.persist_token(&CachedOAuthToken {
+                access_token: "at1".into(),
+                id_token: Some(jwt_with_exp(Some(1))),
+                refresh_token: Some("rt1".into()),
+                expires_at: "1970-01-01T00:00:01Z".into(),
+                token_type: "Bearer".into(),
+            })
+            .unwrap();
+
+            for attempt in 1..=3 {
+                match p.renew().await {
+                    Ok(Renewed::ReauthRequired(ReauthInput::Browser)) => {}
+                    other => failures.push(format!("{status} renew {attempt}: {other:?}")),
+                }
+            }
+            if !mock.matched_async().await {
+                failures.push(format!(
+                    "{status}: the token endpoint was not called exactly once"
+                ));
+            }
+            if p.load_token().map_or(true, |t| t.refresh_token.is_some()) {
+                failures.push(format!(
+                    "{status}: the spent refresh token is still on disk"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// An EXPIRED seeded token (no refresh, no endpoints) can't re-auth in a browser — renew

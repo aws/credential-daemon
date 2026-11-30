@@ -98,6 +98,30 @@ impl CredentialSource {
         }
     }
 
+    /// The region whose STS endpoint takes this source's scope layers, or `None` for a source that
+    /// cannot be scoped (`scoped-credentials` Terminology, design Decision 7). Every scopable
+    /// source names its region, so there is no default.
+    pub fn scope_region(&self) -> Option<String> {
+        match self {
+            Self::AwsIdcSso(c) => Some(c.sso_region.clone()),
+            Self::AwsIamUser(c) => Some(c.region.clone()),
+            Self::AwsRolesAnywhere(c) => c.region.clone().or_else(|| {
+                c.trust_anchor_arn
+                    .split(':')
+                    .nth(3)
+                    .filter(|r| !r.is_empty())
+                    .map(str::to_owned)
+            }),
+            Self::AwsWebIdentity(c) => Some(c.region.clone()),
+            Self::AwsLogin(c) => Some(c.region.clone()),
+            Self::Jwt(_)
+            | Self::StaticSecret(_)
+            | Self::Oauth(_)
+            | Self::JwtBearer(_)
+            | Self::Unsupported => None,
+        }
+    }
+
     /// The environment variable a token-form credential asks to be exported as, if it named one.
     /// `None` for AWS-profile sources (they are not env-var projected) and for a token source that
     /// left the variable to the default.
@@ -260,6 +284,7 @@ pub fn upsert_credential_in(
     name: &str,
     entry: &CredentialSource,
     tags: Option<&Tags>,
+    boundary: Option<&crate::policy::PolicyDocument>,
 ) -> Result<String> {
     validate_name(name)?;
     if let Some(parent) = credentials_path.parent() {
@@ -269,6 +294,12 @@ pub fn upsert_credential_in(
         .parse::<DocumentMut>()
         .map_err(|e| DaemonError::config(format!("failed to parse credentials: {}", e)))?;
     upsert_in_doc(&mut doc, name, entry, tags)?;
+    // A boundary the request names replaces the stored one; none named keeps it (2.8).
+    if let (Some(boundary), Some(table)) =
+        (boundary, doc.get_mut(name).and_then(Item::as_table_mut))
+    {
+        set_boundary(table, Some(boundary));
+    }
     let written = doc.to_string();
     write_config_file(credentials_path, &written)?;
     Ok(written)
@@ -283,8 +314,30 @@ pub fn upsert_credential_in(
 pub struct TaggedSource {
     #[serde(default)]
     pub tags: Tags,
+    /// The boundary policy's text as the file holds it (`scoped-credentials` Requirement 2.1).
+    /// Consumed here, like `tags`, so no source sees it; [`TaggedSource::boundary`] judges it.
+    #[serde(default)]
+    pub boundary_policy: Option<String>,
     #[serde(flatten)]
     pub source: CredentialSource,
+}
+
+impl TaggedSource {
+    /// The entry's boundary, `None` when it has none. `Err` makes this entry alone invalid
+    /// (`scoped-credentials` Requirement 2.2, `drift-detection` 1.10): its text is not a policy,
+    /// or its source cannot carry one. Never ignored, since that would serve a credential its
+    /// owner believes is bounded without the boundary.
+    pub fn boundary(&self) -> Option<std::result::Result<crate::policy::PolicyDocument, String>> {
+        let text = self.boundary_policy.as_deref()?;
+        Some(if self.source.scope_region().is_none() {
+            Err(format!(
+                "a {} credential cannot carry a boundary_policy; only AWS session credentials can",
+                self.source.type_name()
+            ))
+        } else {
+            crate::policy::PolicyDocument::parse(text).map_err(|r| format!("boundary_policy {r}"))
+        })
+    }
 }
 
 /// Every `credentials.toml` entry by name, tags included.
@@ -469,9 +522,14 @@ fn upsert_in_doc(
 
     if let Some(existing) = doc.get_mut(name).and_then(Item::as_table_mut) {
         let kept = existing.remove(TAGS_KEY);
+        // A bootstrap that names no boundary keeps the stored one (`scoped-credentials` 2.8).
+        let boundary = existing.remove(BOUNDARY_KEY);
         existing.clear();
         for (key, item) in rendered.iter() {
             existing.insert(key, item.clone());
+        }
+        if let Some(boundary) = boundary {
+            existing.insert(BOUNDARY_KEY, boundary);
         }
         match (tags, kept) {
             (Some(tags), _) => set_tags(existing, tags),
@@ -490,6 +548,43 @@ fn upsert_in_doc(
 }
 
 const TAGS_KEY: &str = "tags";
+const BOUNDARY_KEY: &str = "boundary_policy";
+
+/// Writes `boundary` as the entry's `boundary_policy`, indented so a person can read and review
+/// it; `None` removes the key. Returns `false`, writing nothing, when the entry does not exist.
+/// Edits `checked`, the bytes the caller verified, as [`set_tags_from`] does.
+pub fn set_boundary_from(
+    credentials_path: &std::path::Path,
+    checked: &str,
+    name: &str,
+    boundary: Option<&crate::policy::PolicyDocument>,
+    before_write: impl FnMut(&str) -> Result<()>,
+) -> Result<Option<String>> {
+    edit_credentials_with(
+        credentials_path,
+        checked,
+        |doc| match doc.get_mut(name).and_then(Item::as_table_mut) {
+            Some(table) => {
+                set_boundary(table, boundary);
+                true
+            }
+            None => false,
+        },
+        before_write,
+        write_config_file,
+    )
+}
+
+fn set_boundary(table: &mut toml_edit::Table, boundary: Option<&crate::policy::PolicyDocument>) {
+    match boundary {
+        Some(doc) => {
+            table.insert(BOUNDARY_KEY, toml_edit::value(doc.pretty()));
+        }
+        None => {
+            table.remove(BOUNDARY_KEY);
+        }
+    }
+}
 
 /// Writes `tags` as the entry's inline `tags` table; an empty set removes the table, so an
 /// untagged entry reads exactly as it did before tags existed.
@@ -1229,5 +1324,167 @@ role_name = "d"
             debug_output.contains("[redacted]"),
             "redaction marker absent from Debug output: {debug_output}"
         );
+    }
+
+    /// `scoped-credentials` Requirements 2.1, 2.2, 2.8, and `drift-detection` 1.10.
+    mod boundary {
+        use super::*;
+        use crate::policy::PolicyDocument;
+
+        const ENTRY: &str = r#"[agent-ro]
+type = "aws-idc-sso"
+start_url = "https://example.awsapps.com/start"
+sso_region = "us-west-2"
+account_id = "123456789012"
+role_name = "Developer"
+boundary_policy = '''
+{
+  "Version": "2012-10-17",
+  "Statement": [{ "Effect": "Allow", "Action": "s3:GetObject", "Resource": "*" }]
+}
+'''
+"#;
+
+        fn canonical(text: &str) -> Vec<u8> {
+            let entries = parse_tagged(text).expect("parses");
+            crate::config::snapshot::canonical_credentials(
+                501,
+                std::path::Path::new("callers/501/credentials.toml"),
+                &entries,
+            )
+            .expect("canonical")
+        }
+
+        #[test]
+        fn a_boundary_is_read_beside_the_source_and_judged_by_its_content() {
+            let entries = parse_tagged(ENTRY).expect("parses");
+            let doc = entries["agent-ro"]
+                .boundary()
+                .expect("present")
+                .expect("valid");
+            assert_eq!(
+                doc.normal_form(),
+                r#"{"Statement":[{"Action":"s3:GetObject","Effect":"Allow","Resource":"*"}],"Version":"2012-10-17"}"#
+            );
+        }
+
+        #[test]
+        fn a_boundary_on_a_source_that_cannot_be_scoped_invalidates_that_entry() {
+            let text = r#"[gh]
+type = "jwt"
+boundary_policy = '{"Statement":[]}'
+"#;
+            let entries = parse_tagged(text).expect("still parses; the entry is what is invalid");
+            let err = entries["gh"]
+                .boundary()
+                .expect("present")
+                .expect_err("refused");
+            assert!(err.contains("jwt"), "{err}");
+        }
+
+        #[test]
+        fn a_boundary_that_is_not_a_policy_invalidates_that_entry_and_is_not_drift() {
+            let bad = ENTRY.replace(
+                "\"Effect\": \"Allow\"",
+                "\"Effect\": \"Allow\", \"Effect\": \"Deny\"",
+            );
+            let entries = parse_tagged(&bad).expect("parses");
+            let err = entries["agent-ro"]
+                .boundary()
+                .expect("present")
+                .expect_err("refused");
+            assert!(err.contains("repeats the key"), "{err}");
+            let none = ENTRY
+                .split("boundary_policy")
+                .next()
+                .expect("prefix")
+                .to_owned();
+            assert_eq!(
+                canonical(&bad),
+                canonical(&none),
+                "no normal form, nothing to compare"
+            );
+        }
+
+        #[test]
+        fn whitespace_never_decides_drift_and_content_and_presence_always_do() {
+            let compact = ENTRY.replace(
+                "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [{ \"Effect\": \"Allow\", \"Action\": \"s3:GetObject\", \"Resource\": \"*\" }]\n}",
+                r#"{"Statement":[{"Resource":"*","Action":"s3:GetObject","Effect":"Allow"}],"Version":"2012-10-17"}"#,
+            );
+            assert_ne!(compact, ENTRY, "the replacement applied");
+            assert_eq!(canonical(&compact), canonical(ENTRY));
+            let changed = ENTRY.replace("s3:GetObject", "s3:PutObject");
+            assert_ne!(canonical(&changed), canonical(ENTRY));
+            let absent = ENTRY
+                .split("boundary_policy")
+                .next()
+                .expect("prefix")
+                .to_owned();
+            assert_ne!(canonical(&absent), canonical(ENTRY));
+        }
+
+        #[test]
+        fn a_re_bootstrap_that_names_no_boundary_keeps_the_stored_one() {
+            let mut doc: DocumentMut = ENTRY.parse().expect("toml");
+            upsert_in_doc(&mut doc, "agent-ro", &sso_entry(), None).expect("upsert");
+            let entries = parse_tagged(&doc.to_string()).expect("parses");
+            assert!(entries["agent-ro"].boundary().expect("kept").is_ok());
+        }
+
+        #[test]
+        fn a_boundary_is_written_readably_and_removed_entirely() {
+            let dir = tempfile::tempdir().expect("tmp");
+            let path = dir.path().join("credentials.toml");
+            let start = ENTRY
+                .split("boundary_policy")
+                .next()
+                .expect("prefix")
+                .to_owned();
+            std::fs::write(&path, &start).expect("write");
+            let doc = PolicyDocument::parse(
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"*"}]}"#,
+            )
+            .expect("valid");
+            let written = set_boundary_from(&path, &start, "agent-ro", Some(&doc), |_| Ok(()))
+                .expect("written")
+                .expect("entry exists");
+            assert!(
+                written.contains("\"Action\": \"s3:ListBucket\""),
+                "indented:\n{written}"
+            );
+            let read = parse_tagged(&written).expect("parses");
+            assert_eq!(
+                read["agent-ro"]
+                    .boundary()
+                    .expect("present")
+                    .expect("valid"),
+                doc
+            );
+
+            let removed = set_boundary_from(&path, &written, "agent-ro", None, |_| Ok(()))
+                .expect("written")
+                .expect("entry exists");
+            assert!(!removed.contains("boundary_policy"), "{removed}");
+            assert!(
+                set_boundary_from(&path, &removed, "missing", None, |_| Ok(()))
+                    .expect("no error")
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn every_scopable_source_names_its_region() {
+            let ra: CredentialSource = toml::from_str(
+                r#"type = "aws-roles-anywhere"
+trust_anchor_arn = "arn:aws:rolesanywhere:eu-west-1:111111111111:trust-anchor/ta"
+profile_arn = "arn:aws:rolesanywhere:eu-west-1:111111111111:profile/p"
+role_arn = "arn:aws:iam::111111111111:role/r"
+"#,
+            )
+            .expect("parses");
+            assert_eq!(ra.scope_region().as_deref(), Some("eu-west-1"));
+            assert_eq!(sso_entry().scope_region().as_deref(), Some("us-east-1"));
+        }
     }
 }

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::credential_store::{CredentialStore, Lookup};
+use crate::credential_store::{CredentialStore, Lookup, Scoped};
 use crate::server::bootstrap::TomlFiles;
 use crate::server::classify::{CallerAssessment, ClaimedIdentity};
 use crate::server::integrity::{
@@ -39,21 +39,25 @@ use credsd_core::config::{self, keys, platform};
 use credsd_core::credential_status::credential_session_status_at;
 use credsd_core::credentials::CredentialData;
 use credsd_core::encryption::EncryptionService;
+use credsd_core::policy::PolicyDocument;
 use credsd_core::presence::{
     self as presence_wire, ApproveParams, ApproveResult, EnrollParams, IdParams,
     METHOD_PRESENCE_ENROLL, METHOD_PRESENCE_REVOKE, METHOD_PRESENCE_STATUS, METHOD_REQUEST_APPROVE,
     METHOD_REQUEST_GET, METHOD_REQUEST_LIST, METHOD_REQUEST_WITHDRAW,
 };
+use credsd_core::providers::scope::{Failure, Layer, LayerError};
 use credsd_core::providers::sso::LogoutEnded;
 use credsd_core::providers::ReauthInput;
+use credsd_core::rpc::ScopeDetail;
 use credsd_core::rpc::{
     Claim, ConfigGetParams, ConfigGetResult, ConfigSetParams, ConfigUnsetParams, CredentialEntry,
     CredentialLogoutParams, CredentialRemoveParams, CredentialResult, CredentialSourceType,
     CredentialSummary, CredentialTagParams, CredentialType, DescribeParams, DomainCode,
     EnvRemoveParams, GetBatchParams, GetBatchResult, GetParams, HealthResult, ListParams,
     ListResult, LogoutResult, Material, OkResult, ProfileManifest, Projection, Provenance,
-    ProviderLogout, Request, Response, RpcError, SessionStatus, METHOD_CONFIG_GET,
-    METHOD_CONFIG_SET, METHOD_CONFIG_UNSET, METHOD_CREDENTIAL_BOOTSTRAP, METHOD_CREDENTIAL_GET,
+    ProviderLogout, Request, Response, RpcError, SessionStatus, METHOD_BOUNDARY_GET,
+    METHOD_BOUNDARY_SET, METHOD_BOUNDARY_UNSET, METHOD_CONFIG_GET, METHOD_CONFIG_SET,
+    METHOD_CONFIG_UNSET, METHOD_CREDENTIAL_BOOTSTRAP, METHOD_CREDENTIAL_GET,
     METHOD_CREDENTIAL_IMPORT, METHOD_CREDENTIAL_LIST, METHOD_CREDENTIAL_LOGIN,
     METHOD_CREDENTIAL_LOGOUT, METHOD_CREDENTIAL_REMOVE, METHOD_CREDENTIAL_TAG,
     METHOD_ENVIRONMENT_CREDENTIALS, METHOD_ENV_REMOVE, METHOD_FILE_REVALIDATE,
@@ -74,6 +78,9 @@ pub struct CallerState {
     pub credentials: Arc<CredentialSources>,
     /// Each credential's tags, by name. A credential with none has no entry.
     pub tags: Arc<HashMap<String, Tags>>,
+    /// Each credential's boundary policy, by name; a credential with none has no entry. `Err`
+    /// makes that credential alone invalid (`scoped-credentials` Requirement 2.2).
+    pub boundaries: Arc<Boundaries>,
     /// Modification times of the two files this state was built from, sampled at load. A
     /// later request compares them against the files on disk and reloads on a mismatch, so
     /// an edit made by anything other than the daemon is not served stale for the process
@@ -108,6 +115,11 @@ impl Drop for CallerState {
         }
     }
 }
+
+/// Every credential's boundary, as [`TaggedSource::boundary`] judged it.
+///
+/// [`TaggedSource::boundary`]: credsd_core::config::credentials::TaggedSource::boundary
+pub type Boundaries = HashMap<String, Result<PolicyDocument, String>>;
 
 /// Modification times of `config.toml` and `credentials.toml` under a caller root.
 ///
@@ -303,20 +315,24 @@ impl Daemon {
             (Err(_), Ok(_)) => (DriftStatus::Drifted, DriftStatus::Drifted),
         };
         let mut config_invalid = None;
-        let (config, credentials, tags) = match parsed {
+        let (config, credentials, tags, boundaries) = match parsed {
             Ok((config, mut entries)) => {
                 let checked = credsd_core::config::credentials::check_tags(&mut entries)
                     .map_err(|e| vec![e.detail()]);
                 let mut credentials = CredentialSources::new();
                 let mut tags = HashMap::new();
+                let mut boundaries = Boundaries::new();
                 for (name, entry) in entries {
+                    if let Some(boundary) = entry.boundary() {
+                        boundaries.insert(name.clone(), boundary);
+                    }
                     if !entry.tags.is_empty() {
                         tags.insert(name.clone(), entry.tags);
                     }
                     credentials.insert(name, entry.source);
                 }
                 match checked.and_then(|()| config.validate(&credentials)) {
-                    Ok(()) => (config, credentials, tags),
+                    Ok(()) => (config, credentials, tags, boundaries),
                     Err(errors) => {
                         let errors = errors.join("; ");
                         tracing::warn!(
@@ -366,6 +382,7 @@ impl Daemon {
             store,
             credentials: Arc::new(credentials),
             tags: Arc::new(tags),
+            boundaries: Arc::new(boundaries),
             sources,
             refresh,
             config_drift,
@@ -436,6 +453,7 @@ impl Daemon {
             store,
             credentials: Arc::new(credentials),
             tags: Default::default(),
+            boundaries: Default::default(),
             // Stamp from the daemon's own caller root so the injected state reads as fresh.
             // It must be the root this daemon serves: stamping a globally resolved path would
             // pin the daemon to whatever tree a concurrent case had left in `CREDSD_DATA_DIR`,
@@ -494,6 +512,9 @@ pub(crate) enum Method {
     CredentialRemove,
     CredentialLogout,
     CredentialTag,
+    BoundarySet,
+    BoundaryUnset,
+    BoundaryGet,
     EnvRemove,
     FileRevalidate,
     /// Handled by `serve_connection` via `bootstrap::handle_profile_bootstrap`; this
@@ -527,6 +548,9 @@ impl Method {
             METHOD_CREDENTIAL_REMOVE => Some(Self::CredentialRemove),
             METHOD_CREDENTIAL_LOGOUT => Some(Self::CredentialLogout),
             METHOD_CREDENTIAL_TAG => Some(Self::CredentialTag),
+            METHOD_BOUNDARY_SET => Some(Self::BoundarySet),
+            METHOD_BOUNDARY_UNSET => Some(Self::BoundaryUnset),
+            METHOD_BOUNDARY_GET => Some(Self::BoundaryGet),
             METHOD_ENV_REMOVE => Some(Self::EnvRemove),
             METHOD_FILE_REVALIDATE => Some(Self::FileRevalidate),
             METHOD_CREDENTIAL_BOOTSTRAP => Some(Self::ProfileBootstrap),
@@ -566,7 +590,10 @@ impl Method {
             Self::ConfigUnset => Self::CredentialRemove,
             Self::CredentialRemove => Self::CredentialLogout,
             Self::CredentialLogout => Self::CredentialTag,
-            Self::CredentialTag => Self::EnvRemove,
+            Self::CredentialTag => Self::BoundarySet,
+            Self::BoundarySet => Self::BoundaryUnset,
+            Self::BoundaryUnset => Self::BoundaryGet,
+            Self::BoundaryGet => Self::EnvRemove,
             Self::EnvRemove => Self::FileRevalidate,
             Self::FileRevalidate => Self::ProfileBootstrap,
             Self::ProfileBootstrap => Self::ProfileLogin,
@@ -593,6 +620,8 @@ impl Method {
             | Self::CredentialRemove
             | Self::CredentialLogout
             | Self::CredentialTag
+            | Self::BoundarySet
+            | Self::BoundaryUnset
             | Self::EnvRemove
             | Self::FileRevalidate
             | Self::ProfileBootstrap
@@ -606,6 +635,7 @@ impl Method {
             | Self::Describe
             | Self::Health
             | Self::ConfigGet
+            | Self::BoundaryGet
             | Self::RequestGet
             | Self::RequestList
             | Self::RequestWithdraw
@@ -646,6 +676,13 @@ pub(crate) fn exposed(method: Method, carrier: Carrier) -> bool {
         (Method::CredentialLogout, Carrier::Stdio) => false,
         (Method::CredentialTag, Carrier::Uds) => true,
         (Method::CredentialTag, Carrier::Stdio) => false,
+        // Boundary management — UDS only; a model must never loosen or read its own limits.
+        (Method::BoundarySet, Carrier::Uds) => true,
+        (Method::BoundarySet, Carrier::Stdio) => false,
+        (Method::BoundaryUnset, Carrier::Uds) => true,
+        (Method::BoundaryUnset, Carrier::Stdio) => false,
+        (Method::BoundaryGet, Carrier::Uds) => true,
+        (Method::BoundaryGet, Carrier::Stdio) => false,
         (Method::EnvRemove, Carrier::Uds) => false,
         (Method::EnvRemove, Carrier::Stdio) => false,
         (Method::FileRevalidate, Carrier::Uds) => true,
@@ -694,17 +731,6 @@ pub async fn dispatch(
     if !exposed(method, carrier) {
         return Response::failure(id, RpcError::method_not_found(&request.method));
     }
-    if matches!(method, Method::Get | Method::List)
-        && request
-            .params
-            .as_ref()
-            .is_some_and(|params| params.contains_key("environment"))
-    {
-        return Response::failure(
-            id,
-            RpcError::invalid_params("`environment` is not supported; name a `credential`"),
-        );
-    }
     match handle(method, request, peer, daemon).await {
         Ok(value) => Response::success(id, value),
         Err(error) => Response::failure(id, error),
@@ -729,6 +755,9 @@ async fn handle(
         Method::CredentialRemove => credential_remove(request, peer, daemon).await,
         Method::CredentialLogout => credential_logout(request, peer, daemon).await,
         Method::CredentialTag => credential_tag(request, peer, daemon).await,
+        Method::BoundarySet => crate::server::boundary::set(request, peer, daemon).await,
+        Method::BoundaryUnset => crate::server::boundary::unset(request, peer, daemon).await,
+        Method::BoundaryGet => crate::server::boundary::get(request, peer, daemon),
         Method::EnvRemove => env_remove(request, peer, daemon).await,
         Method::FileRevalidate => crate::server::revalidate::handle(request, peer, daemon).await,
         // Non-streaming batch seal, routed here directly (unlike bootstrap/login).
@@ -773,7 +802,36 @@ async fn handle(
 }
 
 async fn get(request: &Request, peer: &PeerInfo, daemon: &Daemon) -> Result<Value, RpcError> {
-    let params: GetParams = request.params_as()?;
+    let mut params: GetParams = request.params_as()?;
+    // With no environment table, an environment is the credential of its name, as an environment
+    // of one whose first listed credential is itself (Requirement 4 AC 2). It is folded in before
+    // anything else reads the request, so the access check and audit are those of a request by
+    // `credential`; only the miss code follows the form of the request (Requirement 4 AC 5).
+    let by_environment = params.environment.is_some();
+    if let Some(alias) = params.environment.take() {
+        match params.credential.as_deref() {
+            None => params.credential = Some(alias),
+            Some(credential) if credential == alias => {}
+            Some(_) => {
+                return Err(RpcError::invalid_params(
+                    "`environment` and `credential` name different credentials",
+                ));
+            }
+        }
+    }
+    let served = get_credential(params, peer, daemon).await;
+    if by_environment {
+        served.map_err(environment_miss)
+    } else {
+        served
+    }
+}
+
+async fn get_credential(
+    params: GetParams,
+    peer: &PeerInfo,
+    daemon: &Daemon,
+) -> Result<Value, RpcError> {
     // The form of the request decides the miss code, never what the caller's config holds, so
     // the code discloses nothing the caller did not already know (Requirement 8 AC 7).
     let credential_addressed = params.environment.is_none();
@@ -873,17 +931,76 @@ async fn get(request: &Request, peer: &PeerInfo, daemon: &Daemon) -> Result<Valu
         },
         _ => None,
     };
+    if let Some((account_id, role_name)) = pair {
+        tracing::info!(
+            event = "credential.role_selected",
+            uid,
+            credential = %credential,
+            account_id,
+            role_name,
+            outcome = "allowed",
+            "credential requested for a selected account and role"
+        );
+    }
+    // A boundary is applied to every session served for the credential, a selected pair's
+    // included, and nothing in the request can skip it (`scoped-credentials` Requirement 2.3).
+    let boundary = match caller.boundaries.get(&credential) {
+        Some(Ok(boundary)) => Some(boundary),
+        Some(Err(reason)) => {
+            return Err(config_invalid(&format!(
+                "credential '{credential}': {reason}"
+            )));
+        }
+        None => None,
+    };
+    let scope = requested_scope(&credential, params.scope.as_ref())?;
+    if boundary.is_some() || scope.is_some() {
+        let region = caller
+            .credentials
+            .get(&credential)
+            .and_then(CredentialSource::scope_region);
+        let Some(region) = region else {
+            return Err(unsupported_source(&credential, &caller.credentials));
+        };
+        let served = caller
+            .store
+            .serve_scoped(uid, &credential, pair, boundary, scope.as_ref(), &region)
+            .await;
+        let subject = match params.environment.as_deref() {
+            Some(environment) => Subject::Environment(environment),
+            None => Subject::Credential,
+        };
+        audit_scoped(uid, &credential, boundary, scope.as_ref(), &served);
+        return match served {
+            Scoped::Ready {
+                creds,
+                minted_for_request,
+            } => {
+                let mut result = lookup_to_result(credential, Lookup::Ready(creds), subject)?;
+                if minted_for_request {
+                    result.provenance = Provenance::MintedForRequest;
+                }
+                to_value(result)
+            }
+            Scoped::Base(lookup) => to_value(lookup_to_result(credential, lookup, subject)?),
+            Scoped::Refused {
+                layer,
+                error,
+                boundary_applied,
+            } => Err(layer_refusal(
+                &credential,
+                &region,
+                layer,
+                &error,
+                boundary,
+                scope.as_ref(),
+                boundary_applied,
+                Stage::Fetch,
+            )),
+        };
+    }
     let lookup = match pair {
         Some((account_id, role_name)) => {
-            tracing::info!(
-                event = "credential.role_selected",
-                uid,
-                credential = %credential,
-                account_id,
-                role_name,
-                outcome = "allowed",
-                "credential requested for a selected account and role"
-            );
             caller
                 .store
                 .get_role_credential(uid, &credential, account_id, role_name)
@@ -896,6 +1013,252 @@ async fn get(request: &Request, peer: &PeerInfo, daemon: &Daemon) -> Result<Valu
         None => Subject::Credential,
     };
     to_value(lookup_to_result(credential, lookup, subject)?)
+}
+
+/// The request's `scope`, checked before anything reaches STS (`scoped-credentials` Requirement
+/// 1.2). A document the daemon refuses is `VALIDATION_ERROR`, naming the check, never the text.
+fn requested_scope(
+    credential: &str,
+    scope: Option<&credsd_core::rpc::Scope>,
+) -> Result<Option<PolicyDocument>, RpcError> {
+    let Some(scope) = scope else {
+        return Ok(None);
+    };
+    PolicyDocument::parse(&scope.0)
+        .map(Some)
+        .map_err(|refusal| {
+            RpcError::scope(
+                DomainCode::ValidationError,
+                format!(
+                    "requested scope for '{credential}' {refusal}. No credentials were served."
+                ),
+                ScopeDetail {
+                    reason: Some(refusal.reason()),
+                    layer: Some(Layer::Scope.as_str()),
+                    digest: None,
+                },
+                refusal.remediation(),
+            )
+        })
+}
+
+/// A boundary or a requested scope on a credential whose source cannot be narrowed. Never ignored
+/// (`scoped-credentials` Requirement 4.5).
+fn unsupported_source(credential: &str, credentials: &CredentialSources) -> RpcError {
+    let kind = credentials
+        .get(credential)
+        .map_or("non-AWS", CredentialSource::type_name);
+    RpcError::scope(
+        DomainCode::ScopeUnsupportedSource,
+        format!(
+            "'{credential}' is a {kind} credential; a requested scope applies only to AWS session \
+             credentials. No credentials were served."
+        ),
+        ScopeDetail::default(),
+        "fetch without a scope",
+    )
+}
+
+/// A failed layer as the error a caller sees: the code by cause, the remediation by what the
+/// caller can do (`scoped-credentials` Requirements 5.5, 6.2-6.6). The message names the
+/// credential, the layer, and STS's code, never a policy document.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is one fact the wording needs; a struct used only here would just rename them"
+)]
+pub(crate) fn layer_refusal(
+    credential: &str,
+    region: &str,
+    layer: Layer,
+    error: &LayerError,
+    boundary: Option<&PolicyDocument>,
+    scope: Option<&PolicyDocument>,
+    boundary_applied: bool,
+    stage: Stage,
+) -> RpcError {
+    let policy = match layer {
+        Layer::Boundary => boundary,
+        Layer::Scope => scope,
+    };
+    let digest = policy.map(PolicyDocument::digest);
+    let short = policy.map(|p| p.short_digest()).unwrap_or_default();
+    let what = match layer {
+        Layer::Boundary => format!("its boundary sha256:{short}"),
+        Layer::Scope => format!("the requested scope sha256:{short}"),
+    };
+    let code = error.sts_code.as_deref().unwrap_or("no error code");
+    let not_served = match (stage, layer) {
+        (Stage::Trial, _) => "Nothing was stored.".to_owned(),
+        (Stage::Fetch, Layer::Boundary) => format!(
+            "No credentials were served: '{credential}' is never served without its boundary."
+        ),
+        (Stage::Fetch, Layer::Scope) => "No credentials were served.".to_owned(),
+    };
+    let detail = ScopeDetail {
+        reason: error.reason(),
+        layer: Some(layer.as_str()),
+        digest: digest.as_deref(),
+    };
+    let fallback = match (stage, layer) {
+        (Stage::Trial, _) => "then set the boundary again".to_owned(),
+        (Stage::Fetch, Layer::Boundary) => {
+            format!("or remove the boundary: creds boundary unset --credential {credential}")
+        }
+        (Stage::Fetch, Layer::Scope) => "or fetch without --policy".to_owned(),
+    };
+    match &error.failure {
+        Failure::AccessDenied { principal } => {
+            let who = principal
+                .as_deref()
+                .map(|p| format!(" for {p}"))
+                .unwrap_or_default();
+            if layer == Layer::Scope && boundary_applied {
+                let boundary_short = boundary.map(|b| b.short_digest()).unwrap_or_default();
+                return RpcError::scope(
+                    DomainCode::ScopeDenied,
+                    format!(
+                        "cannot narrow '{credential}' to {what}: AWS refused \
+                         sts:GetScopedCredentials ({code}). The boundary of '{credential}' \
+                         (sha256:{boundary_short}) does not allow it. {not_served}"
+                    ),
+                    detail,
+                    "add \"sts:GetScopedCredentials\" to the boundary's Allow statements, or fetch \
+                     without --policy",
+                );
+            }
+            let role = principal.as_deref().unwrap_or("the credential's role");
+            RpcError::scope(
+                DomainCode::ScopeDenied,
+                format!(
+                    "cannot narrow '{credential}' to {what}: AWS refused \
+                     sts:GetScopedCredentials ({code}){who}. {not_served}"
+                ),
+                detail,
+                format!("allow sts:GetScopedCredentials for {role}, {fallback}"),
+            )
+        }
+        Failure::DepthExceeded | Failure::UnexpectedDepth { .. } => RpcError::scope(
+            DomainCode::ScopeDenied,
+            format!(
+                "cannot narrow '{credential}' to {what}: the session already carries scope layers \
+                 credsd did not apply. {not_served}"
+            ),
+            detail,
+            "the base session must carry no scope layers of its own",
+        ),
+        Failure::Malformed => RpcError::scope(
+            DomainCode::ValidationError,
+            format!(
+                "{} for '{credential}' refused by AWS ({code}): not a valid IAM policy. {not_served}",
+                layer_noun(layer)
+            ),
+            detail,
+            "correct the policy's IAM grammar; IAM Access Analyzer can validate it",
+        ),
+        Failure::PackedTooLarge => RpcError::scope(
+            DomainCode::ValidationError,
+            format!(
+                "{} for '{credential}' refused by AWS ({code}): the resulting session token is too \
+                 large. {not_served}",
+                layer_noun(layer)
+            ),
+            detail,
+            "shorten the policy; earlier layers count toward the same limit",
+        ),
+        Failure::Unavailable => RpcError::scope(
+            DomainCode::ProviderUnavailable,
+            format!(
+                "cannot narrow '{credential}' to {what}: STS in {region} did not answer. \
+                 {not_served}"
+            ),
+            ScopeDetail {
+                reason: None,
+                ..detail
+            },
+            "try again later",
+        ),
+        Failure::InvalidSession => RpcError::reauth_required_for_credential(
+            credential,
+            format!(
+                "credential '{credential}' requires re-authentication: STS rejected its session \
+                 ({code}). {not_served}"
+            ),
+            format!("creds login --credential {credential}"),
+        ),
+    }
+}
+
+fn layer_noun(layer: Layer) -> &'static str {
+    match layer {
+        Layer::Boundary => "boundary",
+        Layer::Scope => "requested scope",
+    }
+}
+
+/// The scoping half of a `credential/get` audit record: the boundary digest or its absence,
+/// whether a scope was supplied and its digest, how many layers were applied, and the failure's
+/// code, reason and layer. Digests only, never a document (`scoped-credentials` Requirement 9).
+fn audit_scoped(
+    uid: u32,
+    credential: &str,
+    boundary: Option<&PolicyDocument>,
+    scope: Option<&PolicyDocument>,
+    served: &Scoped,
+) {
+    let boundary_digest = boundary.map_or_else(|| "none".to_owned(), PolicyDocument::digest);
+    let scope_digest = scope.map_or_else(|| "none".to_owned(), PolicyDocument::digest);
+    let applied = [boundary.is_some(), scope.is_some()]
+        .iter()
+        .filter(|applied| **applied)
+        .count();
+    match served {
+        Scoped::Ready { .. } => tracing::info!(
+            event = "credential.scoped",
+            uid,
+            credential,
+            boundary = %boundary_digest,
+            scope = %scope_digest,
+            layers = applied,
+            scoped_policies_count = applied,
+            outcome = "served",
+            "credential served narrowed"
+        ),
+        Scoped::Base(_) => tracing::info!(
+            event = "credential.scoped",
+            uid,
+            credential,
+            boundary = %boundary_digest,
+            scope = %scope_digest,
+            layers = 0,
+            outcome = "no_base_session",
+            "no base session to narrow"
+        ),
+        Scoped::Refused {
+            layer,
+            error,
+            boundary_applied,
+        } => tracing::warn!(
+            event = "credential.scoped",
+            uid,
+            credential,
+            boundary = %boundary_digest,
+            scope = %scope_digest,
+            layers = usize::from(*boundary_applied),
+            outcome = "refused",
+            layer = layer.as_str(),
+            reason = error.reason().unwrap_or("none"),
+            sts_code = error.sts_code.as_deref().unwrap_or("none"),
+            "a scope layer failed; nothing served"
+        ),
+    }
+}
+
+/// When a layer failed: serving a fetch, or trying a boundary before storing it
+/// (`scoped-credentials` Requirement 3.5).
+#[derive(Clone, Copy)]
+pub(crate) enum Stage {
+    Fetch,
+    Trial,
 }
 
 /// What a request was addressed to, which decides the wording and code of its failures.
@@ -934,6 +1297,19 @@ async fn environment_credentials(
     // `CredentialResult` collected so far, and each zeroizes its material on drop.
     let mut credentials = Vec::with_capacity(members.len());
     for credential in members {
+        // `get_credential` serves the base session, which a boundary forbids by any method
+        // (`scoped-credentials` Requirement 2.4). This method is unexposed today; refusing here
+        // keeps re-exposing it from serving a bounded credential uncut. An invalid boundary is
+        // refused too, as `credential/get` refuses it.
+        if caller.boundaries.contains_key(&credential) {
+            return Err(RpcError::domain(
+                DomainCode::Internal,
+                format!(
+                    "credential '{credential}' has a boundary policy, which \
+                     environment/credentials does not apply"
+                ),
+            ));
+        }
         let lookup = caller.store.get_credential(uid, &credential).await;
         credentials.push(lookup_to_result(
             credential,
@@ -945,7 +1321,26 @@ async fn environment_credentials(
 }
 
 fn list(request: &Request, peer: &PeerInfo, daemon: &Daemon) -> Result<Value, RpcError> {
-    let params: ListParams = request.params_as()?;
+    let mut params: ListParams = request.params_as()?;
+    // With no environment table, an environment is the credential of its name, so the filter keeps
+    // that one credential, and a name the caller does not hold is an environment miss
+    // (Requirement 4 AC 2).
+    let named = params.environment.take();
+    let by_environment = named.is_some();
+    let listed = list_credentials(params, named, peer, daemon);
+    if by_environment {
+        listed.map_err(environment_miss)
+    } else {
+        listed
+    }
+}
+
+fn list_credentials(
+    params: ListParams,
+    named: Option<String>,
+    peer: &PeerInfo,
+    daemon: &Daemon,
+) -> Result<Value, RpcError> {
     let bad = |e: credsd_core::error::DaemonError| RpcError::invalid_params(e.detail());
     let filter = credsd_core::tags::fold(params.tags.unwrap_or_default()).map_err(bad)?;
     credsd_core::tags::validate_filter(&filter).map_err(bad)?;
@@ -953,9 +1348,9 @@ fn list(request: &Request, peer: &PeerInfo, daemon: &Daemon) -> Result<Value, Rp
         // A caller with nothing provisioned has an empty list, not an error. Whether
         // `callers/<uid>/` exists is the daemon's business, and a first run should print
         // "no envs configured" rather than a failure the user has to interpret. Such a caller
-        // has no environments, so a filter names none and is the same miss as below.
-        if params.environment.is_some() {
-            return Err(not_found());
+        // holds no credentials, so a named filter names nothing it holds.
+        if named.is_some() {
+            return Err(credential_not_found());
         }
         return to_value(ListResult {
             credentials: Vec::new(),
@@ -972,22 +1367,14 @@ fn list(request: &Request, peer: &PeerInfo, daemon: &Daemon) -> Result<Value, Rp
     invalid_refusal(&caller)?;
 
     // Every credential the caller holds, once, whether or not an environment composes it
-    // (Requirement 16 AC 4); with a filter, that environment's credentials in its order. A
-    // filter naming no environment is the same miss `credential/get` reports for it.
-    let (names, environment): (Vec<String>, Option<&String>) = match params.environment.as_ref() {
-        Some(filter) => (
-            caller
-                .config
-                .envs
-                .get(filter)
-                .map(credsd_core::config::EnvConfig::credential_list)
-                .ok_or_else(not_found)?,
-            Some(filter),
-        ),
+    // (Requirement 16 AC 4).
+    let names: Vec<String> = match named {
+        Some(name) if caller.credentials.contains_key(&name) => vec![name],
+        Some(_) => return Err(credential_not_found()),
         None => {
             let mut names: Vec<String> = caller.credentials.keys().cloned().collect();
             names.sort_unstable();
-            (names, None)
+            names
         }
     };
     let credentials = names
@@ -999,7 +1386,7 @@ fn list(request: &Request, peer: &PeerInfo, daemon: &Daemon) -> Result<Value, Rp
             }
             let source = caller.credentials.get(&credential);
             Some(CredentialSummary {
-                environment: environment.cloned(),
+                environment: None,
                 kind: source
                     .map(CredentialSource::served_kind)
                     .unwrap_or(SHIPPED_KIND),
@@ -1247,6 +1634,16 @@ fn not_found() -> RpcError {
     credential_not_found()
 }
 
+/// A request by `environment` misses as `ENVIRONMENT_NOT_FOUND`, whatever the cause, so the code
+/// follows the form of the request and never what the caller holds (Requirement 4 AC 5).
+fn environment_miss(error: RpcError) -> RpcError {
+    if error.domain_code() == Some(DomainCode::CredentialNotFound) {
+        RpcError::domain(DomainCode::EnvironmentNotFound, "environment not found")
+    } else {
+        error
+    }
+}
+
 /// The one failure every credential-addressed miss returns, whatever its cause (Requirement 8
 /// AC 7): one code and one message, so a miss discloses nothing.
 pub(crate) fn credential_not_found() -> RpcError {
@@ -1255,7 +1652,7 @@ pub(crate) fn credential_not_found() -> RpcError {
 
 /// The one access check every credential-addressed method passes: a caller that fails it misses
 /// as a name it does not hold (Requirement 8 AC 7). Claim and tier checks are not part of it.
-fn credential_access(peer: &PeerInfo) -> Result<u32, RpcError> {
+pub(crate) fn credential_access(peer: &PeerInfo) -> Result<u32, RpcError> {
     authorized_uid(peer).map_err(|_| credential_not_found())
 }
 
@@ -1267,7 +1664,7 @@ fn credential_access(peer: &PeerInfo) -> Result<u32, RpcError> {
 /// Custody is checked here on every serve, not only when `caller` loaded: a cached state is
 /// reused while both files are unchanged, and custody can break without either file changing
 /// (10.8).
-fn serve_refusal(
+pub(crate) fn serve_refusal(
     daemon: &Daemon,
     uid: u32,
     caller: &CallerState,
@@ -1327,7 +1724,7 @@ fn invalid_refusal(caller: &CallerState) -> Result<(), RpcError> {
         .map_or(Ok(()), |errors| Err(config_invalid(errors)))
 }
 
-fn config_invalid(errors: &str) -> RpcError {
+pub(crate) fn config_invalid(errors: &str) -> RpcError {
     RpcError::domain(
         DomainCode::ConfigInvalid,
         format!(
@@ -1364,7 +1761,7 @@ fn is_replaced_aside_of(entry: &str, credential: &str) -> bool {
         .is_some_and(|id| !id.contains('.'))
 }
 
-fn caller_credentials_path(uid: u32) -> std::path::PathBuf {
+pub(crate) fn caller_credentials_path(uid: u32) -> std::path::PathBuf {
     platform::caller_root(uid).join("credentials.toml")
 }
 
@@ -1610,9 +2007,10 @@ fn current_base(op: &Op, owner: u32, files: &TomlFiles) -> std::io::Result<Optio
             let names: Vec<&str> = credentials.iter().map(String::as_str).collect();
             Some(records_base_of(owner, files, &names)?)
         }
-        Op::RemoveEnvironment { .. } | Op::Revalidate { .. } => {
-            Some(records_base_of(owner, files, &[])?)
-        }
+        Op::RemoveEnvironment { .. }
+        | Op::Revalidate { .. }
+        | Op::BoundarySet { .. }
+        | Op::BoundaryUnset { .. } => Some(records_base_of(owner, files, &[])?),
         Op::Enroll { .. } => None,
     })
 }
@@ -1665,6 +2063,24 @@ fn apply(
         Op::RemoveCredential { credential, .. } => {
             apply_credential_remove(held, owner, credential, files, daemon)?;
             format!("removed credential '{credential}' and its sealed data for uid {owner}")
+        }
+        Op::BoundarySet {
+            credential, policy, ..
+        } => {
+            let policy = PolicyDocument::parse(policy)
+                .map_err(|r| internal(format!("recorded boundary {r}")))?;
+            let old = crate::server::boundary::stored_digest(files, credential);
+            apply_boundary(held, owner, credential, Some(&policy), files, daemon)?;
+            format!(
+                "replaced the boundary of credential '{credential}' ({old}) with {} for uid \
+                 {owner}",
+                policy.digest()
+            )
+        }
+        Op::BoundaryUnset { credential, .. } => {
+            let old = crate::server::boundary::stored_digest(files, credential);
+            apply_boundary(held, owner, credential, None, files, daemon)?;
+            format!("removed the boundary of credential '{credential}' ({old}) for uid {owner}")
         }
         Op::RemoveEnvironment { environment, .. } => {
             apply_env_remove(held, owner, environment, files, daemon)?;
@@ -2300,7 +2716,7 @@ fn sweep_replaced_asides(asides: &[std::path::PathBuf]) -> Result<(), RpcError> 
 /// rolls the seal back to `checked`, so a retry of the same removal succeeds normally. If that
 /// rollback also fails, the snapshot is left vouching for `text` while the file still holds
 /// `checked`: the shared write check then refuses every retry as drift, and revalidation recovers.
-fn seal_credentials_text(
+pub(crate) fn seal_credentials_text(
     verified: &Verified,
     enc: &EncryptionService,
     text: &str,
@@ -2310,7 +2726,10 @@ fn seal_credentials_text(
 }
 
 /// The canonical form of `text` as the snapshot records it, so a verify and a seal agree.
-fn canonical_credentials_text(uid: u32, text: &str) -> credsd_core::error::Result<Vec<u8>> {
+pub(crate) fn canonical_credentials_text(
+    uid: u32,
+    text: &str,
+) -> credsd_core::error::Result<Vec<u8>> {
     let entries = credsd_core::config::credentials::parse_tagged(text)?;
     let rel = std::path::Path::new("callers")
         .join(uid.to_string())
@@ -2377,6 +2796,39 @@ async fn env_remove(
     );
     let remediation = format!("sudo creds request approve {}", challenge.id);
     Err(RpcError::approval_required(&challenge, remediation))
+}
+
+/// Write `boundary` as `credential`'s boundary, or remove it, under the caller's write lock with
+/// `files` the bytes the decision was made against (`scoped-credentials` Requirements 3.4, 3.7).
+pub(crate) fn apply_boundary(
+    held: &Held<'_>,
+    uid: u32,
+    credential: &str,
+    boundary: Option<&PolicyDocument>,
+    files: &TomlFiles,
+    daemon: &Daemon,
+) -> Result<(), RpcError> {
+    records_unchanged(uid, files)?;
+    let mut verified = verify_for_write(daemon, held, uid, files, &[CREDENTIALS])?;
+    let checked = checked_text(&files.credentials)?;
+    let enc = &daemon.encryption;
+    let written = credsd_core::config::credentials::set_boundary_from(
+        &caller_credentials_path(uid),
+        checked,
+        credential,
+        boundary,
+        |text| seal_credentials_text(&verified, enc, text),
+    );
+    daemon.evict_caller(uid);
+    let text = written
+        .map_err(|e| internal(e.to_string()))?
+        .ok_or_else(credential_not_found)?;
+    verified.pin_sealed(
+        CREDENTIALS,
+        &canonical_credentials_text(uid, &text).map_err(|e| internal(e.to_string()))?,
+    );
+    daemon.integrity.write(verified)?;
+    Ok(())
 }
 
 /// The removal `environment/remove` describes, performed once approved. Its credentials are left
@@ -2763,6 +3215,7 @@ mod tests {
             store: state.store.clone(),
             credentials: state.credentials.clone(),
             tags: state.tags.clone(),
+            boundaries: state.boundaries.clone(),
             sources: SourceStamps::sample(&daemon.caller_root(TEST_UID)),
             refresh: None,
             config_drift: status(CONFIG, &state.config_drift),
@@ -2851,13 +3304,15 @@ mod tests {
             }
         }
 
-        /// An environment parameter is refused, while the same named credential is served.
+        /// `environment` never consults an environment table: naming a different credential is
+        /// refused, naming alone one that only an environment table composes is a miss, and the
+        /// named credential is served (Requirement 4 AC 4).
         #[test]
         fn an_environment_never_serves_more_than_the_credential_addressed_request(
             credential in "[a-z][a-z0-9._-]{0,15}",
             other in "[a-z][a-z0-9._-]{0,15}",
         ) {
-            proptest::prop_assume!(credential != other);
+            proptest::prop_assume!(credential != other && credential != "narrow" && other != "narrow");
             let daemon = daemon_with_credentials(
                 &[("narrow", &[other.as_str()])],
                 &[credential.as_str(), other.as_str()],
@@ -2878,6 +3333,17 @@ mod tests {
                 return Err(proptest::test_runner::TestCaseError::fail("environment was served"));
             };
             proptest::prop_assert_eq!(error.code, credsd_core::rpc::CODE_INVALID_PARAMS);
+            let by_alias = rt.block_on(dispatch(
+                &Request::with_params(
+                    Id::from(1),
+                    METHOD_CREDENTIAL_GET,
+                    &serde_json::json!({"environment": "narrow"}),
+                ).expect("object params"),
+                Carrier::Uds,
+                &peer(authorized()),
+                &daemon,
+            ));
+            proptest::prop_assert_eq!(domain_code(&by_alias), Some(DomainCode::EnvironmentNotFound));
             let by_name = rt.block_on(dispatch(
                 &name_only_request(&credential),
                 Carrier::Uds,
@@ -3750,32 +4216,119 @@ mod tests {
         }
     }
 
+    fn call(method: &str, params: serde_json::Value) -> Request {
+        Request::with_params(Id::from(1), method, &params).expect("object params")
+    }
+
+    /// With no environment table, `environment` on `credential/get` names the credential of that
+    /// name: alone, or with the same name, it serves exactly what naming the credential serves.
     #[tokio::test]
-    async fn credential_methods_reject_any_environment_member_before_caller_loading() {
-        let daemon = test_daemon();
-        for method in [METHOD_CREDENTIAL_GET, METHOD_CREDENTIAL_LIST] {
-            for value in [serde_json::Value::Null, serde_json::json!("secret-name")] {
-                let request = Request::with_params(
-                    Id::from(1),
-                    method,
-                    &serde_json::json!({"environment": value, "credential": "dev"}),
-                )
-                .unwrap();
-                let response = dispatch(
-                    &request,
+    async fn get_reads_environment_as_the_credential_name() {
+        let daemon = daemon_with_credentials(&[], &["held", "other"], &["held", "other"]);
+        let get = |params| {
+            let daemon = &daemon;
+            async move {
+                dispatch(
+                    &call(METHOD_CREDENTIAL_GET, params),
                     Carrier::Uds,
-                    &peer(CallerAuth::Unresolved),
-                    &daemon,
+                    &peer(authorized()),
+                    daemon,
                 )
-                .await;
+                .await
+            }
+        };
+        let by_name = get(serde_json::json!({ "credential": "held" })).await;
+        let Outcome::Result(expected) = by_name.outcome else {
+            panic!("named credential not served");
+        };
+        for params in [
+            serde_json::json!({ "environment": "held" }),
+            serde_json::json!({ "environment": "held", "credential": "held" }),
+            serde_json::json!({ "environment": null, "credential": "held" }),
+        ] {
+            let Outcome::Result(value) = get(params.clone()).await.outcome else {
+                panic!("{params}: not served");
+            };
+            assert_eq!(value["credential"], expected["credential"], "{params}");
+            assert_eq!(value["material"], expected["material"], "{params}");
+        }
+    }
+
+    /// A miss by `environment` is one code and one message whatever the cause, an unknown name or
+    /// an unauthorized caller, and it is the environment code because the request named an
+    /// environment (Requirement 4 AC 5).
+    #[tokio::test]
+    async fn an_environment_miss_is_one_code_and_one_message() {
+        let daemon = daemon_with_credentials(&[], &["held"], &["held"]);
+        let mut misses = Vec::new();
+        for method in [METHOD_CREDENTIAL_GET, METHOD_CREDENTIAL_LIST] {
+            for (name, auth) in [
+                ("absent", authorized()),
+                ("held", CallerAuth::Denied(DenyReason::NoRoot)),
+            ] {
+                let request = call(method, serde_json::json!({ "environment": name }));
+                let response = dispatch(&request, Carrier::Uds, &peer(auth), &daemon).await;
                 let Outcome::Error(error) = response.outcome else {
-                    panic!("{method} accepted environment");
+                    panic!("{method} {name}: served");
                 };
-                assert_eq!(error.code, credsd_core::rpc::CODE_INVALID_PARAMS);
-                assert!(error.message.contains("environment"));
-                assert!(!error.message.contains("secret-name"));
+                assert_eq!(
+                    error.domain_code(),
+                    Some(DomainCode::EnvironmentNotFound),
+                    "{method} {name}"
+                );
+                misses.push(error.message);
             }
         }
+        misses.dedup();
+        assert_eq!(misses.len(), 1, "{misses:?}");
+    }
+
+    /// Naming two different credentials is refused before caller state is read, without echoing
+    /// either name.
+    #[tokio::test]
+    async fn get_refuses_environment_and_credential_that_disagree() {
+        let daemon = test_daemon();
+        let request = call(
+            METHOD_CREDENTIAL_GET,
+            serde_json::json!({ "environment": "secret-one", "credential": "secret-two" }),
+        );
+        let response = dispatch(
+            &request,
+            Carrier::Uds,
+            &peer(CallerAuth::Unresolved),
+            &daemon,
+        )
+        .await;
+        let Outcome::Error(error) = response.outcome else {
+            panic!("disagreeing names accepted");
+        };
+        assert_eq!(error.code, credsd_core::rpc::CODE_INVALID_PARAMS);
+        assert!(!error.message.contains("secret-"), "{}", error.message);
+    }
+
+    /// With no environment table, `environment` on `credential/list` keeps the one credential of
+    /// that name, and its row names no environment.
+    #[tokio::test]
+    async fn list_reads_environment_as_a_credential_name() {
+        let daemon = daemon_with_credentials(&[], &["held", "other"], &["held"]);
+        let rows = |response: Response<Value>| {
+            let Outcome::Result(value) = response.outcome else {
+                panic!("list failed");
+            };
+            value["credentials"]
+                .as_array()
+                .expect("credentials")
+                .clone()
+        };
+        let list = |environment: &str, auth| {
+            let daemon = &daemon;
+            let request = list_request(environment);
+            async move { dispatch(&request, Carrier::Uds, &peer(auth), daemon).await }
+        };
+        let held = rows(list("held", authorized()).await);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0]["credential"], "held");
+        assert!(held[0].get("environment").is_none(), "{held:?}");
     }
 
     #[tokio::test]
@@ -5616,6 +6169,452 @@ mod tests {
                     }
                 },
             ));
+        }
+    }
+
+    /// `credential/get` with a boundary and a requested scope, against a mocked STS
+    /// (`scoped-credentials` Requirements 2, 4, 5, 6).
+    mod scoped {
+        use super::*;
+
+        const BOUNDARY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#;
+        const SCOPE: &str = r#"{"Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"*"}],"Version":"2012-10-17"}"#;
+
+        fn scoped_xml(key: &str, count: i32) -> String {
+            format!(
+                r#"<GetScopedCredentialsResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetScopedCredentialsResult><Credentials><AccessKeyId>{key}</AccessKeyId><SecretAccessKey>s</SecretAccessKey><SessionToken>t</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials><SessionInfo><ScopedSessionId>AROA:alice</ScopedSessionId><Arn>arn:aws:sts::111111111111:assumed-role/Dev/alice</Arn></SessionInfo><ScopedPoliciesCount>{count}</ScopedPoliciesCount></GetScopedCredentialsResult><ResponseMetadata><RequestId>r</RequestId></ResponseMetadata></GetScopedCredentialsResponse>"#
+            )
+        }
+
+        fn denied_xml() -> &'static str {
+            r#"<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>User: arn:aws:sts::111111111111:assumed-role/Dev/alice is not authorized to perform: sts:GetScopedCredentials</Message></Error><RequestId>r</RequestId></ErrorResponse>"#
+        }
+
+        /// `agent-ro` (scopable, base session cached) and `gh-token` (a `jwt` source), with
+        /// `boundary` on `agent-ro` when given, and scope layers sent to `sts`.
+        fn daemon(sts: &str, boundary: Option<Result<&str, &str>>) -> Daemon {
+            let key = credsd_core::encryption::generate_key().unwrap();
+            let encryption =
+                Arc::new(credsd_core::encryption::EncryptionService::new(key).unwrap());
+            let mut sources = CredentialSources::default();
+            sources.insert(
+                "agent-ro".into(),
+                CredentialSource::AwsIdcSso(SsoConfig {
+                    start_url: "https://example.awsapps.com/start".into(),
+                    sso_region: "us-west-2".into(),
+                    account_id: "111111111111".into(),
+                    role_name: "Developer".into(),
+                    identity_type: Default::default(),
+                    allowed_roles: Vec::new(),
+                }),
+            );
+            sources.insert(
+                "gh-token".into(),
+                CredentialSource::Jwt(credsd_core::config::JwtConfig {
+                    env_var: None,
+                    identity_type: Default::default(),
+                }),
+            );
+            let store = CredentialStore::new(
+                TEST_UID,
+                &sources,
+                encryption.clone(),
+                Arc::new(tokio::sync::Mutex::new(())),
+                crate::credential_store::records_verified(),
+            )
+            .with_sts_endpoint(sts.to_owned());
+            store.inject_for_test(TEST_UID, "agent-ro", session_creds());
+            store.inject_for_test(
+                TEST_UID,
+                "gh-token",
+                Credentials::access_token("jwt".into(), None),
+            );
+            let mut config = DaemonConfig::default();
+            config.envs.insert(
+                "team".into(),
+                EnvConfig {
+                    credentials: vec!["gh-token".into(), "agent-ro".into()],
+                    ..EnvConfig::default()
+                },
+            );
+            let daemon = Daemon::with_caller(
+                TEST_UID,
+                config,
+                sources,
+                Arc::new(store),
+                encryption,
+                unbacked_root(),
+            );
+            if let Some(boundary) = boundary {
+                let mut registry = crate::server::lock(&daemon.registry);
+                let state = registry.get(&TEST_UID).expect("caller state").clone();
+                let mut boundaries = Boundaries::new();
+                boundaries.insert(
+                    "agent-ro".into(),
+                    boundary
+                        .map(|text| PolicyDocument::parse(text).expect("valid boundary"))
+                        .map_err(str::to_owned),
+                );
+                let bounded = CallerState {
+                    config: state.config.clone(),
+                    store: state.store.clone(),
+                    credentials: state.credentials.clone(),
+                    tags: state.tags.clone(),
+                    boundaries: Arc::new(boundaries),
+                    sources: SourceStamps::sample(&daemon.caller_root(TEST_UID)),
+                    refresh: None,
+                    config_drift: state.config_drift.clone(),
+                    credentials_drift: state.credentials_drift.clone(),
+                    config_invalid: None,
+                };
+                registry.insert(TEST_UID, Arc::new(bounded));
+            }
+            daemon
+        }
+
+        /// `environment/credentials` is unexposed, so this calls its handler past the exposure
+        /// check: whoever exposes it again must not get a bounded credential served uncut
+        /// (Requirement 2.4). One bounded member refuses the whole batch, valid boundary or not.
+        #[tokio::test]
+        async fn the_batch_handler_refuses_a_member_with_a_boundary() {
+            let request = Request::with_params(
+                Id::from(1),
+                METHOD_ENVIRONMENT_CREDENTIALS,
+                &GetBatchParams {
+                    environment: "team".into(),
+                    scope: None,
+                    claim: None,
+                    request_id: None,
+                },
+            )
+            .expect("object params");
+            for boundary in [Ok(BOUNDARY), Err("not a policy")] {
+                let daemon = daemon("http://127.0.0.1:9", Some(boundary));
+                let refused = environment_credentials(&request, &peer(authorized()), &daemon)
+                    .await
+                    .expect_err("a bounded member must refuse the batch");
+                assert_eq!(
+                    refused.domain_code(),
+                    Some(DomainCode::Internal),
+                    "{refused:?}"
+                );
+                assert!(refused.message.contains("agent-ro"), "{}", refused.message);
+            }
+        }
+
+        /// The refusal turns on the boundary alone: without one, the same batch serves both.
+        #[tokio::test]
+        async fn the_batch_handler_serves_members_without_a_boundary() {
+            let request = Request::with_params(
+                Id::from(1),
+                METHOD_ENVIRONMENT_CREDENTIALS,
+                &GetBatchParams {
+                    environment: "team".into(),
+                    scope: None,
+                    claim: None,
+                    request_id: None,
+                },
+            )
+            .expect("object params");
+            let daemon = daemon("http://127.0.0.1:9", None);
+            let served = environment_credentials(&request, &peer(authorized()), &daemon)
+                .await
+                .expect("an unbounded batch is served");
+            assert_eq!(
+                served["credentials"].as_array().map(Vec::len),
+                Some(2),
+                "{served}"
+            );
+        }
+
+        fn get(credential: &str, scope: Option<&str>) -> Request {
+            let mut params = serde_json::json!({ "credential": credential });
+            if let Some(scope) = scope {
+                params["scope"] = Value::String(scope.into());
+            }
+            Request::with_params(Id::from(1), METHOD_CREDENTIAL_GET, &params).unwrap()
+        }
+
+        async fn call(daemon: &Daemon, request: &Request) -> Response<Value> {
+            dispatch(request, Carrier::Uds, &peer(authorized()), daemon).await
+        }
+
+        fn result(response: &Response<Value>) -> Value {
+            match &response.outcome {
+                Outcome::Result(v) => v.clone(),
+                Outcome::Error(e) => panic!("expected a result, got {e:?}"),
+            }
+        }
+
+        /// Every refusal reads as prose: no wrapped literal leaves a run of spaces behind.
+        fn error(response: &Response<Value>) -> RpcError {
+            match &response.outcome {
+                Outcome::Error(e) => {
+                    for text in [Some(e.message.clone()), e.remediation()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        assert!(!text.contains("  "), "a run of spaces in {text:?}");
+                    }
+                    e.clone()
+                }
+                Outcome::Result(v) => panic!("expected an error, got {v}"),
+            }
+        }
+
+        async fn sts_answering(body: String, hits: usize) -> (mockito::ServerGuard, mockito::Mock) {
+            let mut server = mockito::Server::new_async().await;
+            let mock = server
+                .mock("POST", "/")
+                .match_body(mockito::Matcher::Regex(
+                    "Action=GetScopedCredentials".into(),
+                ))
+                .with_header("content-type", "text/xml")
+                .with_body(body)
+                .expect(hits)
+                .create_async()
+                .await;
+            (server, mock)
+        }
+
+        #[tokio::test]
+        async fn a_bounded_credential_never_serves_its_base_session_and_shares_the_bounded_one() {
+            let (server, mock) = sts_answering(scoped_xml("ASIABOUNDED", 1), 1).await;
+            let daemon = daemon(&server.url(), Some(Ok(BOUNDARY)));
+            for _ in 0..2 {
+                let served = result(&call(&daemon, &get("agent-ro", None)).await);
+                assert_eq!(served["material"]["access_key_id"], "ASIABOUNDED");
+                assert_eq!(served["provenance"], "cached_shared");
+            }
+            mock.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn a_requested_scope_is_minted_per_request_above_the_boundary() {
+            let mut server = mockito::Server::new_async().await;
+            let boundary = server
+                .mock("POST", "/")
+                .match_body(mockito::Matcher::Regex(
+                    "Action=GetScopedCredentials.*ScopedSessionDescription=credsd%20boundary"
+                        .into(),
+                ))
+                .with_header("content-type", "text/xml")
+                .with_body(scoped_xml("ASIABOUNDED", 1))
+                .expect(1)
+                .create_async()
+                .await;
+            let scoped = server
+                .mock("POST", "/")
+                .match_body(mockito::Matcher::Regex(
+                    "ScopedSessionDescription=credsd%20scope".into(),
+                ))
+                .with_header("content-type", "text/xml")
+                .with_body(scoped_xml("ASIASCOPED", 2))
+                .expect(2)
+                .create_async()
+                .await;
+            let daemon = daemon(&server.url(), Some(Ok(BOUNDARY)));
+            for _ in 0..2 {
+                let served = result(&call(&daemon, &get("agent-ro", Some(SCOPE))).await);
+                assert_eq!(served["material"]["access_key_id"], "ASIASCOPED");
+                assert_eq!(served["provenance"], "minted_for_request");
+            }
+            boundary.assert_async().await;
+            scoped.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn a_requested_scope_without_a_boundary_is_the_first_layer() {
+            let (server, mock) = sts_answering(scoped_xml("ASIASCOPED", 1), 1).await;
+            let daemon = daemon(&server.url(), None);
+            let served = result(&call(&daemon, &get("agent-ro", Some(SCOPE))).await);
+            assert_eq!(served["provenance"], "minted_for_request");
+            mock.assert_async().await;
+            let unscoped = result(&call(&daemon, &get("agent-ro", None)).await);
+            assert_eq!(
+                unscoped["material"]["access_key_id"], "AKIAIOSFODNN7EXAMPLE",
+                "the scope did not stick to the credential"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_bad_document_is_refused_before_anything_reaches_sts() {
+            let (server, mock) = sts_answering(scoped_xml("X", 1), 0).await;
+            let daemon = daemon(&server.url(), None);
+            for (text, reason) in [
+                (r#"{"Effect":"Deny","Effect":"Allow"}"#, "duplicate_key"),
+                ("{", "not_json"),
+                ("[]", "not_an_object"),
+                ("{\"k\":\"\u{2615}\"}", "invalid_character"),
+            ] {
+                let refused = error(&call(&daemon, &get("agent-ro", Some(text))).await);
+                assert_eq!(
+                    refused.domain_code(),
+                    Some(DomainCode::ValidationError),
+                    "{text}"
+                );
+                assert_eq!(refused.reason(), Some(reason), "{text}");
+                assert!(
+                    !refused.message.contains("Effect\":\"Allow"),
+                    "{}",
+                    refused.message
+                );
+                assert!(refused.remediation().is_some());
+            }
+            mock.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn a_scope_that_is_not_a_string_is_invalid_params() {
+            let daemon = daemon("http://127.0.0.1:9", None);
+            let params =
+                serde_json::json!({"credential": "agent-ro", "scope": {"Version": "2012-10-17"}});
+            let request =
+                Request::with_params(Id::from(1), METHOD_CREDENTIAL_GET, &params).unwrap();
+            let refused = error(&call(&daemon, &request).await);
+            assert_eq!(refused.code, credsd_core::rpc::CODE_INVALID_PARAMS);
+        }
+
+        #[tokio::test]
+        async fn a_scope_on_a_source_that_cannot_be_narrowed_is_refused_not_ignored() {
+            let (server, mock) = sts_answering(scoped_xml("X", 1), 0).await;
+            let daemon = daemon(&server.url(), None);
+            let refused = error(&call(&daemon, &get("gh-token", Some(SCOPE))).await);
+            assert_eq!(
+                refused.domain_code(),
+                Some(DomainCode::ScopeUnsupportedSource)
+            );
+            assert!(refused.message.contains("jwt"), "{}", refused.message);
+            mock.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn an_invalid_boundary_refuses_that_credential_alone() {
+            let daemon = daemon(
+                "http://127.0.0.1:9",
+                Some(Err("boundary_policy is not valid JSON")),
+            );
+            let refused = error(&call(&daemon, &get("agent-ro", None)).await);
+            assert_eq!(refused.domain_code(), Some(DomainCode::ConfigInvalid));
+            assert!(refused.message.contains("agent-ro"), "{}", refused.message);
+            let sibling = result(&call(&daemon, &get("gh-token", None)).await);
+            assert_eq!(sibling["material"]["token"], "jwt");
+        }
+
+        #[tokio::test]
+        async fn a_denied_boundary_serves_nothing_and_names_the_principal() {
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("POST", "/")
+                .with_status(403)
+                .with_header("content-type", "text/xml")
+                .with_body(denied_xml())
+                .create_async()
+                .await;
+            let daemon = daemon(&server.url(), Some(Ok(BOUNDARY)));
+            let refused = error(&call(&daemon, &get("agent-ro", None)).await);
+            assert_eq!(refused.domain_code(), Some(DomainCode::ScopeDenied));
+            assert_eq!(refused.reason(), Some("access_denied"));
+            let data = refused.data.clone().unwrap();
+            assert_eq!(data["layer"], "boundary");
+            assert!(data["digest"].as_str().unwrap().starts_with("sha256:"));
+            let remediation = refused.remediation().unwrap();
+            assert!(
+                remediation.contains("sts:GetScopedCredentials")
+                    && remediation.contains("assumed-role/Dev/alice")
+                    && remediation.contains("creds boundary unset --credential agent-ro"),
+                "{remediation}"
+            );
+            assert!(refused
+                .message
+                .contains("never served without its boundary"));
+        }
+
+        #[tokio::test]
+        async fn a_scope_refused_above_a_boundary_blames_the_boundary() {
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("POST", "/")
+                .match_body(mockito::Matcher::Regex("credsd%20boundary".into()))
+                .with_header("content-type", "text/xml")
+                .with_body(scoped_xml("ASIABOUNDED", 1))
+                .create_async()
+                .await;
+            server
+                .mock("POST", "/")
+                .match_body(mockito::Matcher::Regex("credsd%20scope".into()))
+                .with_status(403)
+                .with_header("content-type", "text/xml")
+                .with_body(denied_xml())
+                .create_async()
+                .await;
+            let daemon = daemon(&server.url(), Some(Ok(BOUNDARY)));
+            let refused = error(&call(&daemon, &get("agent-ro", Some(SCOPE))).await);
+            assert_eq!(refused.data.clone().unwrap()["layer"], "scope");
+            assert!(
+                refused
+                    .remediation()
+                    .unwrap()
+                    .contains("boundary's Allow statements"),
+                "{:?}",
+                refused.remediation()
+            );
+        }
+
+        #[tokio::test]
+        async fn a_failed_re_mint_serves_the_current_bounded_session_never_the_base() {
+            let mut server = mockito::Server::new_async().await;
+            let first = server
+                .mock("POST", "/")
+                .with_header("content-type", "text/xml")
+                .with_body(scoped_xml("ASIABOUNDED", 1))
+                .expect(1)
+                .create_async()
+                .await;
+            let daemon = daemon(&server.url(), Some(Ok(BOUNDARY)));
+            result(&call(&daemon, &get("agent-ro", None)).await);
+            first.assert_async().await;
+            first.remove_async().await;
+            // The base session renews; minting its successor fails.
+            let state = daemon.caller_state(TEST_UID);
+            state
+                .store
+                .inject_for_test_async(
+                    TEST_UID,
+                    "agent-ro",
+                    Credentials::session(
+                        "ASIARENEWED".into(),
+                        "s".into(),
+                        "t".into(),
+                        credsd_core::credentials::expires_in_seconds(3600),
+                    ),
+                )
+                .await;
+            server
+                .mock("POST", "/")
+                .with_status(503)
+                .with_header("content-type", "text/xml")
+                .with_body("<ErrorResponse><Error><Code>ServiceUnavailable</Code><Message>down</Message></Error></ErrorResponse>")
+                .create_async()
+                .await;
+            let served = result(&call(&daemon, &get("agent-ro", None)).await);
+            assert_eq!(served["material"]["access_key_id"], "ASIABOUNDED");
+        }
+
+        #[tokio::test]
+        async fn an_unreachable_sts_with_nothing_bounded_fails_retryably() {
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("POST", "/")
+                .with_status(503)
+                .with_header("content-type", "text/xml")
+                .with_body("<ErrorResponse><Error><Code>ServiceUnavailable</Code><Message>down</Message></Error></ErrorResponse>")
+                .create_async()
+                .await;
+            let daemon = daemon(&server.url(), Some(Ok(BOUNDARY)));
+            let refused = error(&call(&daemon, &get("agent-ro", None)).await);
+            assert_eq!(refused.domain_code(), Some(DomainCode::ProviderUnavailable));
+            assert_eq!(refused.remediation().as_deref(), Some("try again later"));
         }
     }
 }

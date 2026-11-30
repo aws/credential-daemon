@@ -82,14 +82,18 @@ presence is a control.
 ## Requirement 2: The same Principal signs in again without approval
 
 2.1. A sign-in is under the **same provider source** WHEN the existing credential is an `aws-login`
-     source and the bootstrap names the same `region` and names or keeps the same `identity_type`.
-     These are the only settings compared: `callback_port` and `remote` SHALL NOT take part
-     (design, Decision 4).
+     source and the bootstrap names the same `region`, names or keeps the same `identity_type`,
+     and names or keeps the same `boundary_policy`, compared by its normal form
+     (`scoped-credentials` Requirement 1.5). These are the only settings compared: `callback_port`
+     and `remote` SHALL NOT take part (design, Decision 4).
      A credential's tier is its `identity_type`, so a tier change is a different provider source
      and the gate still discloses it. A different provider source — another source type, another
      region, or an `identity_type` the bootstrap names and the credential does not hold — stays a
-     gated replace (`presence-gated-operations` 1.7). A bootstrap that omits `identity_type` keeps
-     the credential's own, so it names no other one.
+     gated replace (`presence-gated-operations` 1.7), and so is a bootstrap that names a
+     `boundary_policy` different from a stored one. A bootstrap that omits `identity_type` or
+     `boundary_policy` keeps the credential's own, so it names no other one. A bootstrap that
+     names a `boundary_policy` where none is stored is not, by that alone, a different provider
+     source: a first boundary can only narrow (`scoped-credentials` Requirement 2.8).
 2.2. WHEN `credential/bootstrap` completes a sign-in for an existing `aws-login` credential under
      the same provider source AND the Signed_In_Identity's Principal equals the Identity_Record's
      Principal, THEN the system SHALL replace the credential's tokens and key without a presence

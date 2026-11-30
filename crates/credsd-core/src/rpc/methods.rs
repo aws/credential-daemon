@@ -17,7 +17,6 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::PROTOCOL_VERSION;
@@ -236,8 +235,6 @@ pub const NOTIFICATION_PROGRESS: &str = "notifications/progress";
 /// misspelled `claim` would *reduce* restriction, so the strict reading is the
 /// fail-closed one.
 ///
-/// `PartialEq` but not `Eq`, because [`Scope`] holds arbitrary JSON and JSON
-/// numbers are not reflexively equal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GetParams {
@@ -279,20 +276,20 @@ pub struct GetParams {
     pub request_id: Option<String>,
 }
 
-/// A caller-supplied session policy, which can only ever narrow.
+/// A caller-supplied session policy, which can only ever narrow: one IAM policy document's text,
+/// as the caller read it (`scoped-credentials` Requirement 1.1).
 ///
-/// **The grammar is not settled**, so this is a placeholder: it holds whatever
-/// JSON the eventual policy shape turns out to be, and settling that shape will
-/// not move the field it sits in. Carrying it now is the point — adding the field
-/// later is the breaking change; adding variants inside it is not.
+/// A string, not an object, so the daemon checks the text the user wrote. A client's JSON parser
+/// keeps one of two repeated keys, so by the time an object reached the daemon the duplicate-key
+/// refusal could no longer fire. Any other JSON type fails as invalid params. The daemon parses it
+/// with [`crate::policy::PolicyDocument::parse`].
 ///
-/// What *is* settled is the meaning of its absence — *boundary-scoped*, never
-/// *unscoped*. There is deliberately no parameter that broadens, replaces, or
-/// suppresses a boundary, and a malformed scope must fail the retrieval rather
-/// than fall back to unscoped material.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+/// Its absence means *boundary-scoped*, never *unscoped*. There is deliberately no parameter that
+/// broadens, replaces, or suppresses a boundary, and a malformed scope must fail the retrieval
+/// rather than fall back to unscoped material.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Scope(pub Value);
+pub struct Scope(pub String);
 
 /// A scope document may name resources that are themselves sensitive, and the
 /// audit trail is required to record a digest of it rather than the document. A
@@ -891,6 +888,66 @@ pub struct EnvRemoveParams {
     pub environment: String,
 }
 
+/// Set a credential's boundary policy (`scoped-credentials` Requirement 3). Ungated for a first
+/// boundary; replacing a different one is gated. Daemon-side, caller-scoped.
+pub const METHOD_BOUNDARY_SET: &str = "boundary/set";
+/// Remove a credential's boundary policy. Gated when there is one.
+pub const METHOD_BOUNDARY_UNSET: &str = "boundary/unset";
+/// Read a credential's boundary policy and its digest. Never gated.
+pub const METHOD_BOUNDARY_GET: &str = "boundary/get";
+
+/// Params for [`METHOD_BOUNDARY_SET`]. `policy` is the document's text, as `scope` is, so the
+/// daemon checks what the user wrote (Requirement 1.1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundarySetParams {
+    #[serde(deserialize_with = "credential_name")]
+    pub credential: String,
+    pub policy: Scope,
+}
+
+/// Params for [`METHOD_BOUNDARY_UNSET`] and [`METHOD_BOUNDARY_GET`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundaryParams {
+    #[serde(deserialize_with = "credential_name")]
+    pub credential: String,
+}
+
+/// Result of [`METHOD_BOUNDARY_SET`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundarySetResult {
+    pub credential: String,
+    pub digest: String,
+    /// False when nothing was written: the policy equals the current one (Requirement 3.2).
+    pub changed: bool,
+    /// Whether AWS accepted the policy as a trial layer. False when there was no base session to
+    /// try it on, so it is checked on the next fetch (Requirement 3.5).
+    pub verified: bool,
+    /// Whether the boundary itself allows `sts:GetScopedCredentials`, so a requested scope and a
+    /// consumer's own layer can narrow further; `None` when that was not verified
+    /// (Requirement 3.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allows_further_scoping: Option<bool>,
+}
+
+/// Result of [`METHOD_BOUNDARY_UNSET`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundaryUnsetResult {
+    pub credential: String,
+    /// False when there was no boundary to remove.
+    pub removed: bool,
+}
+
+/// Result of [`METHOD_BOUNDARY_GET`]: the document indented, with keys sorted, and its digest;
+/// both `null` when the credential has none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundaryGetResult {
+    pub credential: String,
+    pub policy: Option<String>,
+    pub digest: Option<String>,
+}
+
 /// Unit result: the method succeeded, nothing to return.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OkResult {}
@@ -904,6 +961,9 @@ pub struct BootstrapResult {
     pub credential: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<crate::providers::aws_login::Identity>,
+    /// What became of the boundary the request named, when it named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<BoundarySetResult>,
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -1448,6 +1508,11 @@ pub struct ProfileBootstrapParams {
     /// a new credential starts with none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<crate::tags::Tags>,
+    /// A boundary policy's text for the credential (`scoped-credentials` Requirement 2.7).
+    /// Checked before any sign-in starts and tried with AWS after it, before anything is stored.
+    /// Absent keeps an existing credential's boundary; a bootstrap never removes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_policy: Option<Scope>,
     pub provider: ProviderParams,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
@@ -2216,22 +2281,37 @@ mod tests {
         assert_eq!(params.scope, None);
 
         let scoped = GetParams {
-            scope: Some(Scope(serde_json::json!({"Version": "2012-10-17"}))),
+            scope: Some(Scope(r#"{"Version":"2012-10-17"}"#.into())),
             ..atomic_params("dev")
         };
         let encoded = serde_json::to_string(&scoped).expect("serialize");
         assert_eq!(
             encoded,
-            "{\"environment\":\"dev\",\"scope\":{\"Version\":\"2012-10-17\"}}"
+            r#"{"environment":"dev","scope":"{\"Version\":\"2012-10-17\"}"}"#
         );
+    }
+
+    /// The text travels as a string so the daemon sees it unparsed; an object is the wrong type.
+    #[test]
+    fn a_scope_is_a_string_and_an_object_scope_is_refused() {
+        let params: GetParams = serde_json::from_str(
+            r#"{"credential":"agent-ro","scope":"{\"Effect\":\"Deny\",\"Effect\":\"Allow\"}"}"#,
+        )
+        .expect("a string scope deserializes");
+        assert_eq!(
+            params.scope,
+            Some(Scope(r#"{"Effect":"Deny","Effect":"Allow"}"#.into()))
+        );
+        let object = serde_json::from_str::<GetParams>(
+            r#"{"credential":"agent-ro","scope":{"Version":"2012-10-17"}}"#,
+        );
+        assert!(object.is_err());
     }
 
     #[test]
     fn debug_does_not_leak_a_scope_document() {
         let params = GetParams {
-            scope: Some(Scope(
-                serde_json::json!({"Resource": "arn:aws:s3:::secret-bucket"}),
-            )),
+            scope: Some(Scope(r#"{"Resource":"arn:aws:s3:::secret-bucket"}"#.into())),
             ..atomic_params("dev")
         };
         let rendered = format!("{params:?}");
@@ -2481,7 +2561,7 @@ mod tests {
         let doc: serde_json::Value =
             serde_json::from_str(include_str!("../../../../docs/api/openrpc.json"))
                 .expect("the contract parses");
-        // `credential/list` refuses an environment, so a row it returns never carries one.
+        // `credential/list` reads `environment` as a credential name, so a row never carries one.
         let row = serde_json::to_value(CredentialSummary {
             environment: None,
             credential: "login".into(),

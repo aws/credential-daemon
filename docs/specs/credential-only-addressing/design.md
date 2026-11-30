@@ -39,16 +39,48 @@ disabled, so `--env-var` is independent.
 
 The dispatch exposure table marks the six environment and environment-setting methods
 unavailable on every carrier. Their implementations and wire types remain compiled, so a
-future spec can reintroduce them without recovering deleted logic. Before calling a handler,
-dispatch checks whether `credential/get` or `credential/list` contains an `environment`
-member, including `null`. An absent member remains valid. The rejection happens before
-loading caller state, and `credential/get` requires a credential name.
+future spec can reintroduce them without recovering deleted logic.
 
-The OpenRPC document excludes unavailable methods and environment fields.
+### `environment` on `credential/get` and `credential/list`
 
-Integration tests that require a served environment remain in the test suite but are ignored
-while the environment surface is unavailable. Credential-only socket tests cover the active
-behavior.
+The CLI and the socket API have different consumers. The CLI's environment selector has no
+caller outside `creds`, so it is refused. API clients exist that address a credential by
+`environment`, and environment tables are expected to return with many credentials per
+environment and many environments per credential. The parameter is therefore kept, not
+deprecated, and given the meaning it keeps when tables return: with no table, an environment is
+the credential of that name, an environment of one whose first listed credential is itself.
+
+The rule is chosen so the credential a client is served never changes when tables return
+(Requirement 4.6):
+
+| Request | No environment table | Environment table `X` |
+|---|---|---|
+| `get` `{environment: X}` | credential `X` | `X`'s first listed credential, which is credential `X` when one exists |
+| `get` `{environment: X, credential: C}` | `C` if `C` = `X`, else `-32602` | `C` if `X` lists it, else `-32602` |
+| `list` `{environment: X}` | `[X]` | `X`'s credentials |
+| no such `X` | `ENVIRONMENT_NOT_FOUND` | `ENVIRONMENT_NOT_FOUND` |
+
+"First listed" is the default because it is what the retained environment code already serves.
+It makes table order significant, which is why a table named after a credential must list that
+credential first.
+
+Each handler resolves the parameter at its top, before anything else reads the request:
+
+- `get` takes `params.environment` and folds it into `params.credential`: it fills an absent
+  credential and must equal a present one. The rest of the request runs as a request by
+  `credential`, so the access check, drift assessment, and audit record are that request's. The
+  environment-addressed branches below that point stay compiled for later reuse but are never
+  reached.
+- `list` takes `params.environment` as a filter that keeps the named credential.
+
+In both, a `CREDENTIAL_NOT_FOUND` from a request by environment is rewritten to
+`ENVIRONMENT_NOT_FOUND` with one fixed message (`environment_miss`). The rewrite depends only on
+the form of the request, so an unknown name and an unauthorized caller stay indistinguishable,
+and other failures pass through unchanged. The parameter has the same name validation as
+`credential`, so it accepts no name the credential parameter would refuse.
+
+The OpenRPC document excludes unavailable methods and result environment fields, and documents
+the parameter and `ENVIRONMENT_NOT_FOUND` on both methods.
 
 ### Unreachable implementations
 
@@ -68,8 +100,8 @@ withdrawn method returns `-32601` with the same body as an unknown method. Flipp
 `login_one` miss build `DomainCode::CredentialNotFound`. As a result, `authorized_uid`,
 `enumerating_uid`, `authorize_for_bootstrap`, and the misses in `credential/login`,
 `credential/remove`, and `credential/bootstrap` all deny as `CREDENTIAL_NOT_FOUND`
-(Requirement 4.5). `DomainCode::EnvironmentNotFound` keeps its variant and its wire spelling, so
-the code is never reassigned. Only the unreachable environment handlers still construct it.
+(Requirement 4.5). `DomainCode::EnvironmentNotFound` keeps its variant and wire spelling, and
+`environment_miss` is the one place a dispatched request constructs it.
 
 ## Config files
 
@@ -114,10 +146,11 @@ note that limits those criteria to retained internal code:
 | 3.3 | Each omitted `creds config` subcommand fails as unknown, while `config path` works. |
 | 3.4-3.6 | Output and parsing tests cover credential-only listing and no ambient selector. |
 | 4.1 | All six environment methods return the same method-not-found response as an unknown method. |
-| 4.2 | `credential/get` and `credential/list` reject any `environment` value, including `null`, before caller-state access. |
-| 4.3-4.4 | OpenRPC contains no environment surface; credential retrieval tests use only credential restrictions. |
+| 4.2 | `credential/get` serves the same result for `environment` alone, for an equal `environment` and `credential`, and for `credential` with `environment: null`. Disagreeing names are `-32602` before caller-state access, echoing neither. `credential/list` with `environment` returns the one named credential with no `environment` field. An end-to-end socket test covers both methods. |
+| 4.3-4.4 | OpenRPC lists no environment method or result field. An `environment` naming only what an environment table composes is a miss. |
 | 4.1 (guard) | Walk `Method::all()`: every withdrawn method returns the unknown-method body. |
-| 4.5 | For an unauthorized caller and for an absent credential, `credential/get`, `credential/login`, `credential/remove`, and `credential/bootstrap` all return `CREDENTIAL_NOT_FOUND`. |
+| 4.5 | For an unauthorized caller and for an absent credential, `credential/get`, `credential/login`, `credential/remove`, and `credential/bootstrap` all return `CREDENTIAL_NOT_FOUND`. By `environment`, `credential/get` and `credential/list` return `ENVIRONMENT_NOT_FOUND` with one message for both causes. |
+| 4.6 | Not testable while environment tables are invalid. The spec that makes them valid owns the test that a name shared by a table and a credential lists the credential first. |
 | 5 | A config with either environment table spelling is refused on load and revalidation; the file is not rewritten. |
 | Token export name | `creds get --format shell` of a token credential exports the name derived from the credential, both for a credential bootstrapped with `--env-var` and for one without. |
 
@@ -126,10 +159,10 @@ note that limits those criteria to retained internal code:
 | File | Change |
 |---|---|
 | `crates/credsd/src/main.rs` | Credential selector alias and pre-parse refusal; credential-only get/remove; `ConfigAction::Path` only; CLI-only handler and help cleanup. |
-| `crates/credsd-daemon/src/server/dispatch.rs` | Withdraw environment methods at the exposure table; retain their implementations. `not_found` is `CREDENTIAL_NOT_FOUND`. |
+| `crates/credsd-daemon/src/server/dispatch.rs` | Withdraw environment methods at the exposure table; retain their implementations. Resolve `environment` in `get` and `list`; `environment_miss`. `not_found` is `CREDENTIAL_NOT_FOUND`. |
 | `crates/credsd-daemon/src/server/bootstrap.rs` | Use credential-not-found errors for credential bootstrap and login. |
 | `crates/credsd-core/src/config/mod.rs`, `crates/credsd-daemon/src/server/integrity.rs` | Reject environment tables at persisted-file load and revalidation boundaries. |
-| `docs/api/openrpc.json` | Describe only reachable methods and fields. |
+| `docs/api/openrpc.json`, `docs/reference/api.md` | Describe only reachable methods and fields, including `environment` and `ENVIRONMENT_NOT_FOUND`. |
 | `docs/reference/commands.md`, `docs/reference/configuration.md` | Document the CLI surface and retained environment config. |
 | `docs/specs/credential-only-addressing/*` | Define this credential-only boundary. |
 | `docs/specs/{credential-retrieval-api,presence-gated-operations,static-secret-credentials,drift-detection,client-storage-delegation}/requirements.md` | Applicability notes; `static-secret-credentials` examples. |

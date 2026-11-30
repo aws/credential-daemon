@@ -110,11 +110,11 @@ Three new seams replace it, all sharper than the one they retire:
   MCP, and SDK compatibility endpoints are run-time ease-of-use tooling, future development built
   on this API. This spec states only what that tooling may rely on and the lines it is held to
   (Requirements 12 and 13).
-- **Not a policy language.** Scope and boundary *documents* are specified by
-  `scope-down-plugin`. This spec governs only how a scope reaches the daemon and what the
-  daemon does with the fact that one was supplied.
-- **Not a decision on where boundaries attach.** That is a live conflict with an accepted
-  spec; it is recorded in Open Decisions with a favored option, not settled here.
+- **Not a policy language.** Scope and boundary *documents*, and how the daemon applies them,
+  are specified by `scoped-credentials`. This spec governs only how a scope reaches the daemon
+  and what the daemon does with the fact that one was supplied.
+- **Not the boundary mechanism.** Where a boundary attaches is settled in Open Decision 1
+  (amended 2026-11-23): on the credential, as `scoped-credentials` specifies.
 - **Not multi-credential profiles.** M:N profile→credential is out of scope. The API MUST
   NOT foreclose it (Requirement 1 AC 5), which is a constraint, not an adoption.
 
@@ -135,12 +135,13 @@ Three new seams replace it, all sharper than the one they retire:
 - **Credential_Kind**: the discriminant of the material — today `session-credentials` or
   `access-token` (`CredentialData` in `src/credentials.rs`). Not the same as the credential
   *source* type (`sso`, and future source types), which describes how material is obtained.
-- **Requested_Scope**: a session policy supplied by the caller on a single retrieval, which
-  can only narrow. Layer 2 of `scope-down-plugin`.
-- **Boundary**: a session policy applied unconditionally by the daemon, which the caller
-  cannot broaden or bypass. Layer 1 of `scope-down-plugin`.
-- **Effective_Permissions**: `Role ∩ Boundary ∩ Requested_Scope`, per `scope-down-plugin`
-  Req 1 AC 5.
+- **Requested_Scope**: a policy document supplied by the caller on a single retrieval, which
+  can only narrow. The requested scope of `scoped-credentials`.
+- **Boundary**: a policy document applied unconditionally by the daemon, which the caller
+  cannot broaden or bypass. A credential's boundary policy, per `scoped-credentials`
+  Requirement 2.
+- **Effective_Permissions**: `Role ∩ Boundary ∩ Requested_Scope`, each applied as one
+  `GetScopedCredentials` layer (`scoped-credentials` Requirement 5).
 - **Foreign_Shim**: an execution shim credsd does not own, which obtains material through
   this API — a language SDK credential provider, a container init, a CI runner, a
   `credential_process` entry in a generated AWS config.
@@ -243,6 +244,14 @@ AC 2 and AC 5 placed restriction on the profile. They are amended: a credential'
 a gated re-bootstrap. An environment composes credentials and MAY add restriction, which narrows
 only (Requirement 10 AC 8). AC 3 still holds, because a Credential-addressed request is served
 under the credential's restrictions, and an environment-addressed request can only add to them.
+
+### Amended, 2026-11-23 — a boundary is the credential's own
+
+AC 5's bar on a per-credential `boundary_policy` is withdrawn. A credential carries at most one
+boundary policy of its own (`scoped-credentials` Requirement 2), applied to every session served
+for it, so there is one boundary per unit of material and nothing for a second copy to disagree
+with. An environment-level boundary is not specified: no current method takes an environment
+(`credential-only-addressing`).
 
 ## Requirement 3: Aggregate Retrieval Is All-or-None
 
@@ -656,8 +665,8 @@ Open questions, not settled by this amendment:
 - **Environment-level `identity_type` and `region`.** They remain in `config.toml` and narrow a
   request that names the environment. Whether they are kept once every restriction is
   credential-owned, or deprecated and removed in a future revision, is open.
-- **Boundary application.** Open Decision 1 still blocks boundary application. When it lands, a
-  boundary attached to an environment narrows only, by AC 8.
+- **Boundary application.** Settled by Open Decision 1 (amended 2026-11-23): the boundary is the
+  credential's own, and `scoped-credentials` specifies how it is applied.
 - **Field name.** The params keep `credential`. Whether to also accept the SDK protocol's `name`
   is open.
 - **Environment-addressed configuration.** `config/set|get|unset` and `environment/describe` stay
@@ -1237,21 +1246,27 @@ of the sign-in's roles the material is minted for.
 11. A `credential/bootstrap` naming an existing `aws-idc-sso` credential, with a provider that
     changes none of the credential's stored settings, is a re-authentication: the system MUST
     replace its sign-in without a presence challenge. The stored settings are `start_url`,
-    `sso_region`, `identity_type`, `account_id`, `role_name`, and `allowed_roles`, compared
-    exactly as bootstrap stores them. A request MUST name both `account_id` and `role_name` or
+    `sso_region`, `identity_type`, `account_id`, `role_name`, `allowed_roles`, and
+    `boundary_policy`, compared exactly as bootstrap stores them, except `boundary_policy`, which
+    is compared by its normal form (`scoped-credentials` Requirement 1.5). A request MUST name both `account_id` and `role_name` or
     neither, as AC 1 requires of `credential/get`; naming one without the other MUST fail as
     invalid params (`-32602`) with a message that names the fields and not their values, before
     any config or keystore is read and before any provider flow runs, since a half pair would
     otherwise be approved as one pair and have its missing half resolved at sign-in. A request
-    that omits `account_id`, `role_name`, or `allowed_roles` keeps the stored value of each, and
+    that omits `account_id`, `role_name`, `allowed_roles`, or `boundary_policy` keeps the stored
+    value of each, and
     MUST NOT prompt for an account or a role, so a re-authentication completes with no client
     selection. An omitted `allowed_roles` MUST be
     distinguishable from an empty one: absent keeps the credential's allowed list, and an empty
-    list clears it, which is a change and so gated. A request naming any stored setting with
+    list clears it, which is a change and so gated. A `boundary_policy` named where none is
+    stored is not, by that alone, a change, since a first boundary can only narrow
+    (`scoped-credentials` Requirement 2.8). A request naming any stored setting with
     another value, or a provider whose type is not the credential's source, is a replace: it
     MUST be gated on verified presence by `presence-gated-operations` Req 1.7, and the approval
     MUST name each changed setting by its stored key, one clause per setting, with its old and new
-    value. WHEN `start_url` or `sso_region` changes, the approval MUST also name the stored
+    value; a changed `boundary_policy` is named by its old and new digests, with the new
+    document shown (`scoped-credentials` Requirement 3.3). WHEN `start_url` or `sso_region`
+    changes, the approval MUST also name the stored
     `account_id` and `role_name` and every `allowed_roles` pair, since they carry over to the new
     values, and MUST mark them as kept, apart from the change clauses, so a reader can tell a
     value that changes from one that carries over. A pair the allowed list already names is not
@@ -1390,7 +1405,15 @@ than honoring it unrestricted.
 **Amended, 2026-11-09.** A request MAY name only a credential. It is served under the
 credential's own restrictions (Requirement 2, amended), and an environment, when named, narrows
 only (Requirement 10 AC 6-8). This settles which restriction applies to the identity and approval
-axes. Boundary application stays open and blocked as described above.
+axes.
+
+**Amended, 2026-11-23 — settled for option 1.** Boundaries move to the credential. The case
+option 1 was said to lose, two profiles sharing one login with different boundaries, has no
+surface once no method takes an environment (`credential-only-addressing`). The
+base-directory question that blocked this decision (Spec Conflicts item 2) does not arise: a
+boundary is a document held inline in the credential's `credentials.toml` entry, never a path
+(`scoped-credentials` Requirement 1.1). `scoped-credentials` specifies boundary application, and
+this decision no longer blocks any increment.
 
 ### 2. Scope on Aggregate_Retrieval (Requirement 4 AC 4)
 
@@ -1483,10 +1506,10 @@ Per `AGENTS.md` spec coherence, these are surfaced rather than resolved.
    intended* under N:1 for the alias reason in Requirement 2's rationale, so reconciliation is
    owed regardless of this spec's fate. Status of that requirement is `proposal`, and
    enforcement is Increment 2, so nothing shipped depends on it yet.
-2. **`scope-down-plugin` Req 1 AC 2** still lacks a base directory for relative
-   `boundary_policy` values after `DaemonConfig::profile_data_dir` was deleted. Requirement 2
-   AC 2 depends on boundaries being resolvable per profile, so that open question blocks
-   Requirement 2's implementation, not merely scope-down's.
+2. ~~**`scope-down-plugin` Req 1 AC 2**~~ — **RESOLVED, 2026-11-23.** The question was a base
+   directory for relative `boundary_policy` paths. A boundary is now a document held inline in
+   `credentials.toml` (`scoped-credentials` Requirement 1.1), so there is no path to resolve.
+   Open Decision 1 is settled on that basis.
 3. **`config-set-get-unset` Req 5 AC 1** names `bootstrap` as the mechanism for repointing a
    profile at another credential source, which `bootstrap` cannot do (no `--credential` flag;
    a gap in the current CLI). This spec's Requirement 1 assumes profiles and credentials
@@ -1522,10 +1545,9 @@ Per `AGENTS.md` spec coherence, these are surfaced rather than resolved.
 
 ## Dependencies
 
-- **Blocks:** `scope-down-plugin` Layer 2 (no input surface for a scope without Requirement
-  4); M:N profile→credential (no manifest, no default-credential designation).
-- **Blocked by:** Open Decision 1, which needs the `scope-down-plugin` base-directory
-  question settled to be implementable.
+- **Blocks:** M:N profile→credential (no manifest, no default-credential designation).
+- **Specified by:** `scoped-credentials`, for the Boundary and Requested_Scope documents
+  (Requirements 2 and 4 here).
 - **Interacts with:** `credential-proxy` and `aws-config-file-generation` (projections at the
   edge under Requirement 12 AC 1, both run-time tooling),
   `secrets-source-plugin` (already treats a profile as an aggregate of one credential plus N

@@ -128,6 +128,34 @@ is sealed under `credentials/<name>/`. Every type also takes `identity_type`
 lowercase; two keys that fold to the same key are refused, as are more than 32 tags. An unknown
 `type` loads as unsupported rather than failing the file.
 
+An AWS session credential (`aws-idc-sso`, `aws-iam-user`, `aws-roles-anywhere`,
+`aws-web-identity`, `aws-login`) may also carry `boundary_policy`: one IAM policy document as a
+string, which narrows every session served for it. Set it with `creds boundary set`, not by hand:
+the daemon writes it indented for review, and an edit by hand is drift like any other. Whitespace
+and key order in it never count as a change; its content does. A `boundary_policy` that is not a
+valid policy, or one on any other type, makes that credential alone `CONFIG_INVALID`: it is never
+served without its boundary, and other credentials are unaffected.
+
+```toml
+[agent-ro]
+type = "aws-idc-sso"
+start_url = "https://example.awsapps.com/start"
+sso_region = "us-west-2"
+account_id = "123456789012"
+role_name = "Developer"
+boundary_policy = '''
+{
+  "Statement": [
+    {
+      "Action": "s3:GetObject",
+      "Effect": "Allow",
+      "Resource": "*"
+    }
+  ],
+  "Version": "2012-10-17"
+}'''
+```
+
 ```toml
 [work-sso]
 type = "aws-idc-sso"
