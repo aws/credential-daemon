@@ -32,7 +32,15 @@ pub async fn fetch_credential_in_env(
     credential: &str,
     claimed: ClaimedIdentity,
 ) -> Result<Credentials> {
-    fetch_uds(socket_path, Some(env), Some(credential), None, claimed).await
+    fetch_uds(
+        socket_path,
+        Some(env),
+        Some(credential),
+        None,
+        None,
+        claimed,
+    )
+    .await
 }
 
 /// Fetch one credential by name, with no environment: served under the credential's own
@@ -44,7 +52,7 @@ pub async fn fetch_credential(
     credential: &str,
     claimed: ClaimedIdentity,
 ) -> Result<Credentials> {
-    fetch_uds(socket_path, None, Some(credential), None, claimed).await
+    fetch_uds(socket_path, None, Some(credential), None, None, claimed).await
 }
 
 /// Fetch `credential` within `env`, or the env's own default when `credential` is `None`.
@@ -58,7 +66,7 @@ pub async fn fetch_credential_in_env_or_default(
     credential: Option<&str>,
     claimed: ClaimedIdentity,
 ) -> Result<Credentials> {
-    fetch_uds(socket_path, Some(env), credential, None, claimed).await
+    fetch_uds(socket_path, Some(env), credential, None, None, claimed).await
 }
 
 /// Fetch an env's default credential from the daemon over the Unix domain socket.
@@ -68,7 +76,7 @@ pub async fn fetch_from_daemon_uds(
     env: &str,
     claimed: ClaimedIdentity,
 ) -> Result<Credentials> {
-    fetch_uds(socket_path, Some(env), None, None, claimed).await
+    fetch_uds(socket_path, Some(env), None, None, None, claimed).await
 }
 
 /// Fetch another account and role of an `aws-idc-sso` credential's sign-in: the stored pair, or
@@ -84,7 +92,29 @@ pub async fn fetch_role_credential(
     claimed: ClaimedIdentity,
 ) -> Result<Credentials> {
     let pair = Some((account_id, role_name));
-    fetch_uds(socket_path, env, credential, pair, claimed).await
+    fetch_uds(socket_path, env, credential, pair, None, claimed).await
+}
+
+/// Fetch `credential`, its selected `pair` when given, narrowed further by `scope`: one policy
+/// document's text, sent unparsed so the daemon checks what the user wrote
+/// (`scoped-credentials` Requirements 1.1, 4.6). The session is minted for this request alone.
+#[cfg(unix)]
+pub async fn fetch_scoped_credential(
+    socket_path: &std::path::Path,
+    credential: &str,
+    pair: Option<(&str, &str)>,
+    scope: &str,
+    claimed: ClaimedIdentity,
+) -> Result<Credentials> {
+    fetch_uds(
+        socket_path,
+        None,
+        Some(credential),
+        pair,
+        Some(scope),
+        claimed,
+    )
+    .await
 }
 
 /// Send one `credential/get` for `profile` (optionally selecting `credential` within it) and
@@ -100,16 +130,19 @@ async fn fetch_uds(
     environment: Option<&str>,
     credential: Option<&str>,
     pair: Option<(&str, &str)>,
+    scope: Option<&str>,
     claimed: ClaimedIdentity,
 ) -> Result<Credentials> {
-    use crate::rpc::{uds, Claim, CredentialResult, GetParams, Material, METHOD_CREDENTIAL_GET};
+    use crate::rpc::{
+        uds, Claim, CredentialResult, GetParams, Material, Scope, METHOD_CREDENTIAL_GET,
+    };
 
     let params = GetParams {
         environment: environment.map(str::to_owned),
         credential: credential.map(str::to_owned),
         account_id: pair.map(|p| p.0.to_owned()),
         role_name: pair.map(|p| p.1.to_owned()),
-        scope: None,
+        scope: scope.map(|s| Scope(s.to_owned())),
         // Presence is the claim; the daemon only ever uses it to add restriction (Req 8.2).
         claim: (claimed == ClaimedIdentity::Agentic).then_some(Claim::Agentic),
         request_id: None,

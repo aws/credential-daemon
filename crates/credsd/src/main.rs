@@ -126,6 +126,12 @@ enum Commands {
         #[arg(long = "tag", global = true, value_name = "KEY=VALUE", value_parser = parse_tag_pair)]
         tags: Vec<(String, String)>,
 
+        /// A boundary policy for the credential: inline JSON, `file://<path>`, or
+        /// `fileb://<path>`. Checked before sign-in and tried with AWS after it; nothing is
+        /// stored if AWS refuses it. Absent, a replaced credential keeps its boundary.
+        #[arg(long, global = true, value_name = "POLICY")]
+        boundary_policy: Option<String>,
+
         #[command(subcommand)]
         provider: Option<BootstrapProvider>,
     },
@@ -166,6 +172,16 @@ enum Commands {
         /// the daemon walks the process tree regardless of whether it is passed.
         #[arg(long)]
         agentic: bool,
+        /// Narrow this one fetch further by an IAM policy: inline JSON, `file://<path>`, or
+        /// `fileb://<path>`. The session is minted for this fetch alone.
+        #[arg(long, value_name = "POLICY")]
+        policy: Option<String>,
+    },
+    /// Show, set, or remove a credential's boundary policy, which narrows every session served
+    /// for it. Adding one needs no approval; replacing or removing one does.
+    Boundary {
+        #[command(subcommand)]
+        action: BoundaryAction,
     },
     /// List configured credentials and their status
     List {
@@ -223,6 +239,31 @@ enum Commands {
     Presence {
         #[command(subcommand)]
         action: PresenceAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BoundaryAction {
+    /// Set the boundary: inline JSON, `file://<path>`, or `fileb://<path>`
+    Set {
+        /// The credential to bound.
+        #[arg(long, visible_alias = "name")]
+        credential: String,
+        /// The IAM policy document.
+        #[arg(long, value_name = "POLICY")]
+        policy: String,
+    },
+    /// Remove the boundary
+    Unset {
+        /// The credential whose boundary to remove.
+        #[arg(long, visible_alias = "name")]
+        credential: String,
+    },
+    /// Show the boundary and its digest
+    Show {
+        /// The credential whose boundary to show.
+        #[arg(long, visible_alias = "name")]
+        credential: String,
     },
 }
 
@@ -579,23 +620,29 @@ async fn main() -> ExitCode {
             credential,
             name_prefix,
             tags,
+            boundary_policy,
             provider,
-        } => succeeded(cmd_bootstrap(credential, name_prefix, tags, provider).await),
+        } => {
+            succeeded(cmd_bootstrap(credential, name_prefix, tags, boundary_policy, provider).await)
+        }
         Commands::Get {
             credential,
             account,
             role,
             format,
             agentic,
+            policy,
         } => succeeded(
             cmd_get(
                 credential,
                 account.zip(role),
                 format,
                 claimed_identity(agentic),
+                policy,
             )
             .await,
         ),
+        Commands::Boundary { action } => succeeded(cmd_boundary(action).await),
         Commands::Config { action } => match action {
             ConfigAction::Path => {
                 print!(
@@ -731,6 +778,7 @@ async fn cmd_bootstrap(
     credential: Option<String>,
     name_prefix: Option<String>,
     tags: Vec<(String, String)>,
+    boundary_policy: Option<String>,
     provider: Option<BootstrapProvider>,
 ) -> credsd_core::error::Result<()> {
     use credsd_client::{ProfileBootstrapParams, ProfileLoginParams};
@@ -746,6 +794,9 @@ async fn cmd_bootstrap(
         None if tags.is_some() => Err(credsd_core::error::DaemonError::config(
             "--tag needs a provider; use 'creds tag set' to tag an existing credential",
         )),
+        None if boundary_policy.is_some() => Err(credsd_core::error::DaemonError::config(
+            "--boundary-policy needs a provider; use 'creds boundary set' on an existing credential",
+        )),
         None => {
             let credential = credential.ok_or_else(|| {
                 credsd_core::error::DaemonError::config(
@@ -759,7 +810,13 @@ async fn cmd_bootstrap(
             send_login_rpc(&socket, &params).await
         }
         Some(p) => {
+            let boundary_policy = boundary_policy
+                .as_deref()
+                .map(read_policy_arg)
+                .transpose()?
+                .map(credsd_core::rpc::Scope);
             let params = ProfileBootstrapParams {
+                boundary_policy,
                 credential,
                 name_prefix,
                 provider: build_provider_params(p)?,
@@ -767,6 +824,24 @@ async fn cmd_bootstrap(
                 request_id: None,
             };
             let result = send_bootstrap_rpc(&socket, &params).await?;
+            if let Some(boundary) = &result.boundary {
+                let verified = if boundary.verified {
+                    "verified with AWS"
+                } else {
+                    "not verified with AWS: no session to try it on; checked on the next fetch"
+                };
+                eprintln!("  boundary  {} ({verified})", short_digest(&boundary.digest));
+                if boundary.allows_further_scoping == Some(false) {
+                    eprintln!(
+                        "  ! this boundary does not allow sts:GetScopedCredentials, so `creds get \
+                         --policy` on\n    this credential will be refused, and so will any \
+                         narrowing a consumer adds."
+                    );
+                }
+                if boundary.changed {
+                    eprintln!("\n{SERVED_KEEP_PERMISSIONS}");
+                }
+            }
             if let (Some(name), Some(who)) = (&result.credential, &result.identity) {
                 eprintln!(
                     "Saved credential '{}', signed in as {} {} in account {}.",
@@ -786,6 +861,7 @@ async fn cmd_bootstrap(
     _credential: Option<String>,
     _name_prefix: Option<String>,
     _tags: Vec<(String, String)>,
+    _boundary_policy: Option<String>,
     _provider: Option<BootstrapProvider>,
 ) -> credsd_core::error::Result<()> {
     Err(credsd_core::error::DaemonError::config(
@@ -1431,6 +1507,7 @@ async fn cmd_get(
     pair: Option<(String, String)>,
     format: Option<String>,
     claimed: ClaimedIdentity,
+    policy: Option<String>,
 ) -> credsd_core::error::Result<()> {
     use credsd_core::config::platform;
     use credsd_core::error::DaemonError;
@@ -1438,9 +1515,19 @@ async fn cmd_get(
     use std::io::IsTerminal;
 
     let fmt = get::OutputFormat::from_str_opt(format.as_deref())?;
+    let scope = policy.as_deref().map(read_policy_arg).transpose()?;
     let socket = platform::client_socket_path();
     let fetch = || async {
-        if let Some((account_id, role_name)) = &pair {
+        if let Some(scope) = &scope {
+            credsd_core::credential_resolve::fetch_scoped_credential(
+                &socket,
+                &credential,
+                pair.as_ref().map(|(a, r)| (a.as_str(), r.as_str())),
+                scope,
+                claimed,
+            )
+            .await
+        } else if let Some((account_id, role_name)) = &pair {
             credsd_core::credential_resolve::fetch_role_credential(
                 &socket,
                 None,
@@ -1490,11 +1577,12 @@ async fn cmd_get(
     pair: Option<(String, String)>,
     format: Option<String>,
     claimed: ClaimedIdentity,
+    policy: Option<String>,
 ) -> credsd_core::error::Result<()> {
     use credsd_core::get;
 
     let _ = get::OutputFormat::from_str_opt(format.as_deref())?;
-    let _ = (credential, pair, claimed);
+    let _ = (credential, pair, claimed, policy);
 
     Err(credsd_core::error::DaemonError::config(
         "a running daemon is not yet supported on this platform \
@@ -1668,6 +1756,137 @@ async fn performed_on_approval(
         }
         other => other,
     }
+}
+
+/// A policy argument as the AWS CLI reads one: inline JSON, `file://<path>` for a file's text, or
+/// `fileb://<path>` for its bytes. Returned as text, unparsed: every check is the daemon's
+/// (`scoped-credentials` Requirement 4.6). A file that is not UTF-8 cannot travel as a JSON
+/// string, so it is refused here; that is the one thing the client judges.
+#[cfg(unix)]
+fn read_policy_arg(arg: &str) -> credsd_core::error::Result<String> {
+    use credsd_core::error::DaemonError;
+    let read = |path: &str| {
+        std::fs::read(path)
+            .map_err(|e| DaemonError::config(format!("cannot read policy file {path}: {e}")))
+    };
+    let bytes = if let Some(path) = arg.strip_prefix("fileb://") {
+        read(path)?
+    } else if let Some(path) = arg.strip_prefix("file://") {
+        read(path)?
+    } else {
+        return Ok(arg.to_owned());
+    };
+    String::from_utf8(bytes)
+        .map_err(|_| DaemonError::config(format!("policy {arg} is not UTF-8 text")))
+}
+
+/// `sha256:` and the first 16 hex digits of a digest, as the commands print it.
+#[cfg(unix)]
+fn short_digest(digest: &str) -> String {
+    digest.chars().take(23).collect()
+}
+
+#[cfg(unix)]
+const SERVED_KEEP_PERMISSIONS: &str = "Sessions already served keep their permissions until they \
+     expire,\nor until the role's active sessions are revoked in IAM.";
+
+#[cfg(unix)]
+async fn cmd_boundary(action: BoundaryAction) -> credsd_core::error::Result<()> {
+    use credsd_core::error::DaemonError;
+    let socket = credsd_core::config::platform::client_socket_path();
+    match action {
+        BoundaryAction::Show { credential } => {
+            let shown = credsd_client::boundary_get(&socket, &credential).await?;
+            match (shown.digest, shown.policy) {
+                (Some(digest), Some(policy)) => {
+                    println!("Boundary for '{credential}'  {}", short_digest(&digest));
+                    println!("{policy}");
+                }
+                _ => println!(
+                    "'{credential}' has no boundary. Sessions carry every permission of its role."
+                ),
+            }
+        }
+        BoundaryAction::Set { credential, policy } => {
+            let text = read_policy_arg(&policy)?;
+            match credsd_client::boundary_set(&socket, &credential, &text).await {
+                Ok(set) if !set.changed => {
+                    eprintln!("'{credential}' already has this boundary. Nothing changed.");
+                }
+                Ok(set) => {
+                    eprintln!(
+                        "\u{2713} Boundary set for '{credential}'  {}",
+                        short_digest(&set.digest)
+                    );
+                    if set.verified {
+                        eprintln!(
+                            "  verified with AWS: sts:GetScopedCredentials accepted the policy"
+                        );
+                    } else {
+                        eprintln!(
+                            "  not verified with AWS: '{credential}' has no session to verify \
+                             with. The policy is checked on the next fetch."
+                        );
+                    }
+                    match set.allows_further_scoping {
+                        Some(false) => eprintln!(
+                            "  ! this boundary does not allow sts:GetScopedCredentials, so `creds \
+                             get --policy` on\n    '{credential}' will be refused, and so will \
+                             any narrowing a consumer adds.\n    To allow both, add \
+                             \"sts:GetScopedCredentials\" to an Allow statement."
+                        ),
+                        None if set.verified => eprintln!(
+                            "  whether it allows further narrowing was not verified; AWS did not \
+                             answer the check"
+                        ),
+                        _ => {}
+                    }
+                    eprintln!(
+                        "\nSessions served for '{credential}' from now on are narrowed by this \
+                         policy.\n{SERVED_KEEP_PERMISSIONS}"
+                    );
+                }
+                Err(DaemonError::ApprovalRequired(challenge)) => {
+                    if !presence::satisfy(&challenge).await? {
+                        return Err(DaemonError::config(format!(
+                            "not applied yet: it takes effect when request {} is approved",
+                            challenge.id
+                        )));
+                    }
+                    eprintln!("\u{2713} Boundary replaced for '{credential}'");
+                    eprintln!("\n{SERVED_KEEP_PERMISSIONS}");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        BoundaryAction::Unset { credential } => {
+            match credsd_client::boundary_unset(&socket, &credential).await {
+                Ok(unset) if !unset.removed => {
+                    eprintln!("'{credential}' has no boundary. Nothing to remove.");
+                }
+                Ok(_) => eprintln!("\u{2713} Boundary removed for '{credential}'"),
+                Err(DaemonError::ApprovalRequired(challenge)) => {
+                    if !presence::satisfy(&challenge).await? {
+                        return Err(DaemonError::config(format!(
+                            "not applied yet: it takes effect when request {} is approved",
+                            challenge.id
+                        )));
+                    }
+                    eprintln!("\u{2713} Boundary removed for '{credential}'");
+                    eprintln!("\n{SERVED_KEEP_PERMISSIONS}");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn cmd_boundary(_action: BoundaryAction) -> credsd_core::error::Result<()> {
+    Err(credsd_core::error::DaemonError::config(
+        "a running daemon is not yet supported on this platform",
+    ))
 }
 
 /// Delete a credential and its sealed material, on approval.
@@ -2667,5 +2886,75 @@ mod tests {
     #[test]
     fn list_text_escapes_daemon_supplied_names() {
         assert!(!list_text(&[summary("evil\x1b[2J")]).contains('\x1b'));
+    }
+
+    /// `scoped-credentials` Requirement 4.6: a policy reaches the daemon as the text the user
+    /// wrote, whichever of the AWS CLI's three forms named it.
+    #[cfg(unix)]
+    #[test]
+    fn a_policy_argument_is_read_as_text_and_sent_unparsed() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let duplicate = r#"{"Effect":"Deny","Effect":"Allow"}"#;
+        let path = dir.path().join("p.json");
+        std::fs::write(&path, duplicate).expect("write");
+        assert_eq!(read_policy_arg(duplicate).expect("inline"), duplicate);
+        let file = format!("file://{}", path.display());
+        assert_eq!(
+            read_policy_arg(&file).expect("file"),
+            duplicate,
+            "not parsed, so not deduplicated"
+        );
+        let fileb = format!("fileb://{}", path.display());
+        assert_eq!(read_policy_arg(&fileb).expect("fileb"), duplicate);
+
+        let latin = dir.path().join("latin.json");
+        std::fs::write(&latin, [b'{', 0xe9, b'}']).expect("write");
+        let err = read_policy_arg(&format!("fileb://{}", latin.display())).expect_err("not UTF-8");
+        assert!(err.to_string().contains("not UTF-8"), "{err}");
+        let missing = read_policy_arg("file:///nonexistent/credsd.json").expect_err("missing");
+        assert!(
+            missing.to_string().contains("cannot read policy file"),
+            "{missing}"
+        );
+    }
+
+    #[test]
+    fn boundary_subcommands_name_one_credential() {
+        let cli = Cli::try_parse_from([
+            "creds",
+            "boundary",
+            "set",
+            "--credential",
+            "agent-ro",
+            "--policy",
+            "file://ro.json",
+        ])
+        .expect("parses");
+        match cli.command {
+            Commands::Boundary {
+                action: BoundaryAction::Set { credential, policy },
+            } => {
+                assert_eq!(credential, "agent-ro");
+                assert_eq!(policy, "file://ro.json");
+            }
+            other => panic!("{other:?}"),
+        }
+        for sub in ["unset", "show"] {
+            Cli::try_parse_from(["creds", "boundary", sub, "--name", "agent-ro"]).expect(sub);
+            assert!(
+                Cli::try_parse_from(["creds", "boundary", sub]).is_err(),
+                "{sub} needs a credential"
+            );
+        }
+        let get =
+            Cli::try_parse_from(["creds", "get", "--credential", "agent-ro", "--policy", "{}"])
+                .expect("parses");
+        assert!(matches!(
+            get.command,
+            Commands::Get {
+                policy: Some(_),
+                ..
+            }
+        ));
     }
 }

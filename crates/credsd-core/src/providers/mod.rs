@@ -8,6 +8,7 @@ pub mod jwt;
 pub mod jwt_bearer;
 pub mod oauth;
 pub mod roles_anywhere;
+pub mod scope;
 pub mod sso;
 pub mod static_secret;
 

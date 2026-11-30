@@ -38,6 +38,14 @@
           "description": "Given, the credential's tags become exactly this object; omitted, a new credential has none and a replaced one keeps its own."
         },
         {
+          "name": "boundary_policy",
+          "schema": {
+            "$ref": "#/components/schemas/Scope"
+          },
+          "required": false,
+          "description": "A boundary policy for the credential. Checked before any sign-in starts and tried with AWS after it; if AWS refuses it, nothing is stored. Absent keeps an existing credential's boundary; a bootstrap never removes one. One that replaces a different stored boundary is a gated replace."
+        },
+        {
           "name": "provider",
           "schema": {
             "$ref": "#/components/schemas/ProviderParams"
@@ -101,6 +109,15 @@
         },
         {
           "$ref": "#/components/errors/CustodyBroken"
+        },
+        {
+          "$ref": "#/components/errors/ValidationError"
+        },
+        {
+          "$ref": "#/components/errors/ScopeDenied"
+        },
+        {
+          "$ref": "#/components/errors/ScopeUnsupportedSource"
         }
       ],
       "x-carriers": [
@@ -128,8 +145,16 @@
           "schema": {
             "$ref": "#/components/schemas/Name"
           },
-          "required": true,
-          "description": "The credential to serve under its own restrictions."
+          "required": false,
+          "description": "The credential to serve under its own restrictions. Required unless environment is given."
+        },
+        {
+          "name": "environment",
+          "schema": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "required": false,
+          "description": "An environment to serve from. With no environment table, the environment is the credential of that name. Alone, it serves the environment's first listed credential. With credential, the credential must be in the environment, or the request is invalid params."
         },
         {
           "name": "account_id",
@@ -185,6 +210,9 @@
           "$ref": "#/components/errors/CredentialNotFound"
         },
         {
+          "$ref": "#/components/errors/EnvironmentNotFound"
+        },
+        {
           "$ref": "#/components/errors/ReauthRequired"
         },
         {
@@ -210,13 +238,22 @@
         },
         {
           "$ref": "#/components/errors/CustodyBroken"
+        },
+        {
+          "$ref": "#/components/errors/ValidationError"
+        },
+        {
+          "$ref": "#/components/errors/ScopeDenied"
+        },
+        {
+          "$ref": "#/components/errors/ScopeUnsupportedSource"
         }
       ],
       "x-carriers": [
         "uds"
       ],
       "x-deny-unknown-params": true,
-      "description": "A credential miss returns CREDENTIAL_NOT_FOUND, one message for every cause."
+      "description": "A miss by credential returns CREDENTIAL_NOT_FOUND, and a miss by environment returns ENVIRONMENT_NOT_FOUND, one message each for every cause."
     },
     {
       "name": "credential/import",
@@ -317,6 +354,14 @@
       "paramStructure": "by-name",
       "params": [
         {
+          "name": "environment",
+          "schema": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "required": false,
+          "description": "Only the environment's credentials. With no environment table, the environment is the credential of that name. Rows never carry an environment."
+        },
+        {
           "name": "tags",
           "schema": {
             "$ref": "#/components/schemas/TagFilter"
@@ -355,6 +400,9 @@
         },
         {
           "$ref": "#/components/errors/CredentialNotFound"
+        },
+        {
+          "$ref": "#/components/errors/EnvironmentNotFound"
         },
         {
           "$ref": "#/components/errors/ConfigInvalid"
@@ -600,6 +648,178 @@
       ],
       "x-deny-unknown-params": true,
       "description": "Merges into the existing tags: keys not named keep their values, and a key in set that already exists takes the new value; credential/bootstrap with tags instead replaces the whole set. Ungated. A key in both set and unset (after folding), or a result that breaks the tag grammar or the 32-tag limit, is INVALID_PARAMS and writes nothing. An unknown or unauthorized credential is CREDENTIAL_NOT_FOUND."
+    },
+    {
+      "name": "boundary/set",
+      "summary": "Set a credential's boundary policy.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "credential",
+          "schema": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "required": true
+        },
+        {
+          "name": "policy",
+          "schema": {
+            "$ref": "#/components/schemas/Scope"
+          },
+          "required": true
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/BoundarySetResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/CredentialNotFound"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        },
+        {
+          "$ref": "#/components/errors/ConfigDrifted"
+        },
+        {
+          "$ref": "#/components/errors/ConfigInvalid"
+        },
+        {
+          "$ref": "#/components/errors/IntegrityUnverifiable"
+        },
+        {
+          "$ref": "#/components/errors/CustodyBroken"
+        },
+        {
+          "$ref": "#/components/errors/ValidationError"
+        },
+        {
+          "$ref": "#/components/errors/ScopeDenied"
+        },
+        {
+          "$ref": "#/components/errors/ScopeUnsupportedSource"
+        },
+        {
+          "$ref": "#/components/errors/ApprovalRequired"
+        },
+        {
+          "$ref": "#/components/errors/ReauthRequired"
+        },
+        {
+          "$ref": "#/components/errors/ProviderUnavailable"
+        }
+      ],
+      "x-carriers": [
+        "uds"
+      ],
+      "x-deny-unknown-params": true,
+      "description": "Every session served for the credential is narrowed by the policy, as one sts:GetScopedCredentials layer. The policy is tried with AWS on the credential's session before it is stored; a policy AWS refuses stores nothing. A first boundary is ungated, since it can only narrow; the same policy changes nothing; a different one is APPROVAL_REQUIRED, decided under the write lock. AWS session credentials only."
+    },
+    {
+      "name": "boundary/unset",
+      "summary": "Remove a credential's boundary policy.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "credential",
+          "schema": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "required": true
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/BoundaryUnsetResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/CredentialNotFound"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        },
+        {
+          "$ref": "#/components/errors/ConfigDrifted"
+        },
+        {
+          "$ref": "#/components/errors/ConfigInvalid"
+        },
+        {
+          "$ref": "#/components/errors/IntegrityUnverifiable"
+        },
+        {
+          "$ref": "#/components/errors/CustodyBroken"
+        },
+        {
+          "$ref": "#/components/errors/ApprovalRequired"
+        }
+      ],
+      "x-carriers": [
+        "uds"
+      ],
+      "x-deny-unknown-params": true,
+      "description": "APPROVAL_REQUIRED when the credential has a boundary: its challenge shows the document and says sessions will carry every permission of the role. With no boundary, changes nothing and is ungated."
+    },
+    {
+      "name": "boundary/get",
+      "summary": "Read a credential's boundary policy and its digest.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "credential",
+          "schema": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "required": true
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/BoundaryGetResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/CredentialNotFound"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        },
+        {
+          "$ref": "#/components/errors/ConfigDrifted"
+        },
+        {
+          "$ref": "#/components/errors/ConfigInvalid"
+        },
+        {
+          "$ref": "#/components/errors/IntegrityUnverifiable"
+        },
+        {
+          "$ref": "#/components/errors/CustodyBroken"
+        }
+      ],
+      "x-carriers": [
+        "uds"
+      ],
+      "x-deny-unknown-params": true,
+      "description": "Never gated."
     },
     {
       "name": "file/revalidate",
@@ -2033,7 +2253,8 @@
         "description": "Caller-supplied correlation id, opaque to the daemon."
       },
       "Scope": {
-        "description": "Caller-supplied session policy that can only narrow. The grammar is not settled; any JSON value is carried. Absence means boundary-scoped, never unscoped. A malformed scope fails the retrieval."
+        "type": "string",
+        "description": "One IAM policy document's text, as a JSON string, checked by the daemon: one JSON object, no key repeated at any depth, only characters U+0020-U+00FF plus tab, LF, CR in keys and values, at most 2,048 bytes in compact sorted-key form. A policy given as an object is INVALID_PARAMS. Absence of a scope means boundary-scoped, never unscoped."
       },
       "SessionStatus": {
         "type": "string",
@@ -2120,6 +2341,78 @@
           "pattern": "^[ -~]*$"
         },
         "description": "A credential's tags: user-chosen key=value labels, at most 32. Values are printable ASCII of at most 256 bytes and are never folded. Labels only: tags never grant or deny access and are visible to every caller that may list the credential, so they must not hold secrets."
+      },
+      "BoundarySetResult": {
+        "type": "object",
+        "required": [
+          "credential",
+          "digest",
+          "changed",
+          "verified"
+        ],
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "digest": {
+            "type": "string",
+            "description": "sha256: and the lowercase hex SHA-256 of the policy's normal form."
+          },
+          "changed": {
+            "type": "boolean",
+            "description": "False when the policy equals the current boundary, so nothing was written."
+          },
+          "verified": {
+            "type": "boolean",
+            "description": "Whether AWS accepted the policy as a trial layer. False when there was no session to try it on; it is checked on the next fetch."
+          },
+          "allows_further_scoping": {
+            "type": "boolean",
+            "description": "Whether the boundary allows sts:GetScopedCredentials, so a requested scope or a consumer's own layer can narrow further. Absent when not verified."
+          }
+        }
+      },
+      "BoundaryUnsetResult": {
+        "type": "object",
+        "required": [
+          "credential",
+          "removed"
+        ],
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "removed": {
+            "type": "boolean",
+            "description": "False when there was no boundary to remove."
+          }
+        }
+      },
+      "BoundaryGetResult": {
+        "type": "object",
+        "required": [
+          "credential",
+          "policy",
+          "digest"
+        ],
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "policy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The document indented, with keys sorted; null when the credential has none."
+          },
+          "digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       }
     },
     "errors": {
@@ -2177,6 +2470,13 @@
         "message": "No such credential is visible to the caller.",
         "data": {
           "code": "CREDENTIAL_NOT_FOUND"
+        }
+      },
+      "EnvironmentNotFound": {
+        "code": -32000,
+        "message": "No such environment is visible to the caller.",
+        "data": {
+          "code": "ENVIRONMENT_NOT_FOUND"
         }
       },
       "CustodyBroken": {
@@ -2259,6 +2559,27 @@
         "message": "Account and role selection applies only to an aws-idc-sso credential.",
         "data": {
           "code": "ROLE_SELECTION_UNSUPPORTED"
+        }
+      },
+      "ValidationError": {
+        "code": -32000,
+        "message": "A param was well formed but its content failed a check; data.reason names the check. Nothing was done.",
+        "data": {
+          "code": "VALIDATION_ERROR"
+        }
+      },
+      "ScopeDenied": {
+        "code": -32000,
+        "message": "STS refused a scope layer; data.reason and data.layer say why and where. Nothing was served in place of the narrowed session.",
+        "data": {
+          "code": "SCOPE_DENIED"
+        }
+      },
+      "ScopeUnsupportedSource": {
+        "code": -32000,
+        "message": "The credential's source does not produce a temporary AWS session, so it cannot be narrowed.",
+        "data": {
+          "code": "SCOPE_UNSUPPORTED_SOURCE"
         }
       }
     }

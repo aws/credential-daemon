@@ -219,6 +219,14 @@ pub fn error_to_daemon(subject: Option<&str>, error: RpcError) -> DaemonError {
         Some(DomainCode::CustodyBroken) => {
             DaemonError::config(format!("integrity custody broken: {}", error.message))
         }
+        // The daemon's message and its remediation, shown as the daemon worded them
+        // (`scoped-credentials` Requirement 6.5).
+        Some(DomainCode::ValidationError)
+        | Some(DomainCode::ScopeDenied)
+        | Some(DomainCode::ScopeUnsupportedSource) => match error.remediation() {
+            Some(remediation) => DaemonError::remote(format!("{}\n{remediation}", error.message)),
+            None => DaemonError::remote(error.message),
+        },
         Some(DomainCode::ProviderUnavailable)
         | Some(DomainCode::WrongCredentialType)
         | Some(DomainCode::RoleNotAllowed)
@@ -249,6 +257,9 @@ mod tests {
             (DomainCode::RoleSelectionUnsupported, "provider"),
             (DomainCode::IdentityMismatch, "provider"),
             (DomainCode::Internal, "provider"),
+            (DomainCode::ValidationError, "provider"),
+            (DomainCode::ScopeDenied, "provider"),
+            (DomainCode::ScopeUnsupportedSource, "provider"),
             (DomainCode::ConfigDrifted, "drifted"),
             (DomainCode::ConfigInvalid, "invalid"),
             (DomainCode::IntegrityUnverifiable, "unverifiable"),

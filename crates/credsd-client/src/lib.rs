@@ -626,6 +626,63 @@ pub async fn credential_tag(
     .await
 }
 
+/// Set a credential's boundary policy from the document's text (`scoped-credentials` 3.1). A
+/// replacement answers `APPROVAL_REQUIRED` and changes nothing until approved.
+#[cfg(unix)]
+pub async fn boundary_set(
+    socket: &Path,
+    credential: &str,
+    policy: &str,
+) -> DaemonResult<credsd_core::rpc::BoundarySetResult> {
+    use credsd_core::rpc::{uds, BoundarySetParams, Scope, METHOD_BOUNDARY_SET};
+    uds::call(
+        socket,
+        METHOD_BOUNDARY_SET,
+        &BoundarySetParams {
+            credential: credential.to_owned(),
+            policy: Scope(policy.to_owned()),
+        },
+        Some(credential),
+    )
+    .await
+}
+
+/// Remove a credential's boundary policy. Gated when there is one.
+#[cfg(unix)]
+pub async fn boundary_unset(
+    socket: &Path,
+    credential: &str,
+) -> DaemonResult<credsd_core::rpc::BoundaryUnsetResult> {
+    use credsd_core::rpc::{uds, BoundaryParams, METHOD_BOUNDARY_UNSET};
+    uds::call(
+        socket,
+        METHOD_BOUNDARY_UNSET,
+        &BoundaryParams {
+            credential: credential.to_owned(),
+        },
+        Some(credential),
+    )
+    .await
+}
+
+/// Read a credential's boundary policy and its digest.
+#[cfg(unix)]
+pub async fn boundary_get(
+    socket: &Path,
+    credential: &str,
+) -> DaemonResult<credsd_core::rpc::BoundaryGetResult> {
+    use credsd_core::rpc::{uds, BoundaryParams, METHOD_BOUNDARY_GET};
+    uds::call(
+        socket,
+        METHOD_BOUNDARY_GET,
+        &BoundaryParams {
+            credential: credential.to_owned(),
+        },
+        Some(credential),
+    )
+    .await
+}
+
 /// Protocol liveness check.
 #[cfg(unix)]
 pub async fn health(socket: &Path) -> DaemonResult<HealthResult> {

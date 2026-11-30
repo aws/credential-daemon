@@ -3,12 +3,15 @@
 ## Introduction
 
 A caller names a credential with `--credential <NAME>` or `--name <NAME>` on the CLI, or with
-the `credential` parameter on the socket. No CLI command or socket method exposes an
-environment. A request that still names one fails rather than silently selecting a
-different credential.
+the `credential` parameter on the socket. No CLI command exposes an environment, and a CLI
+invocation that still names one fails rather than silently selecting a different credential.
+On the socket, `credential/get` and `credential/list` also take an `environment`. With no
+environment table, an environment is the credential of that name, so a client that addresses a
+credential by environment is served the same credential whether or not environment tables
+exist. No other socket method serves an environment.
 
 Environment implementation remains in the codebase for a later decision to reintroduce it.
-Its handlers are unreachable through dispatch, and nothing serves an environment.
+Its handlers are unreachable through dispatch, and no served request reads an environment table.
 `config.toml` files containing environment tables are invalid.
 
 ## Requirement 1: One credential selector, two spellings
@@ -50,19 +53,33 @@ Its handlers are unreachable through dispatch, and nothing serves an environment
    an environment.
 6. The CLI SHALL not derive a credential from `$AWS_PROFILE` or any other ambient variable.
 
-## Requirement 4: No reachable environment socket surface
+## Requirement 4: Environments on the socket
 
 1. `environment/credentials`, `environment/describe`, `environment/remove`, `config/set`,
    `config/get`, and `config/unset` SHALL return method-not-found (`-32601`) on every carrier.
-2. `credential/get` and `credential/list` SHALL reject an `environment` parameter, including
-   `null`, as invalid params (`-32602`) before loading caller state. The error SHALL name the
-   parameter without echoing its value. `credential/get` SHALL require `credential`.
-3. Results and the OpenRPC document SHALL contain no environment field or method.
-4. No served credential or audit outcome SHALL depend on an environment definition.
-5. Every dispatched method that names a subject names a credential. Its not-found failure, and
-   its deny-by-absence failure for a caller not authorized for it, SHALL be
-   `CREDENTIAL_NOT_FOUND`. No dispatched method SHALL emit `ENVIRONMENT_NOT_FOUND`. The code
-   stays reserved and SHALL NOT be reassigned to another meaning.
+2. `credential/get` and `credential/list` SHALL accept an optional `environment` parameter.
+   With no environment table, an environment SHALL be the credential of that name, with that
+   credential as its only and first listed member. An `environment` of `null` SHALL be treated
+   as absent.
+   - On `credential/get`, `environment` alone SHALL serve the environment's first listed
+     credential, served, refused, and audited exactly as a request that names that credential
+     with `credential`. Given with `credential`, the credential SHALL be a member of the
+     environment. Otherwise the request SHALL fail as invalid params (`-32602`) before loading
+     caller state, and the error SHALL echo neither value. A request with neither parameter
+     SHALL fail as invalid params.
+   - On `credential/list`, `environment` SHALL keep only the environment's credentials. Rows
+     SHALL NOT name the environment.
+3. Results SHALL contain no environment field, and the OpenRPC document SHALL list no
+   environment method.
+4. No served credential or audit outcome SHALL depend on an environment table.
+5. A request names its subject by credential or, on `credential/get` and `credential/list`, by
+   environment. A miss by credential, including the deny-by-absence failure for a caller not
+   authorized for it, SHALL be `CREDENTIAL_NOT_FOUND`. A miss by environment, for any cause,
+   SHALL be `ENVIRONMENT_NOT_FOUND`. Each SHALL carry one message for every cause, so the code
+   follows the form of the request and never what the caller holds.
+6. A request by `environment` SHALL be served the same credential whether or not environment
+   tables exist. An environment table that shares its name with a credential SHALL list that
+   credential first; a configuration where it does not SHALL be invalid.
 
 ## Requirement 5: Environment tables are invalid
 

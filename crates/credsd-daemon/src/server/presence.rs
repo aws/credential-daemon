@@ -75,6 +75,18 @@ pub enum Op {
         credential: String,
         base: [u8; 32],
     },
+    /// Replace a credential's boundary with `policy`, its normal form (`scoped-credentials`
+    /// Requirement 3.2). Performed on approval, from this record: a policy is not a secret.
+    BoundarySet {
+        credential: String,
+        policy: String,
+        base: [u8; 32],
+    },
+    /// Remove a credential's boundary. Performed on approval.
+    BoundaryUnset {
+        credential: String,
+        base: [u8; 32],
+    },
     /// Delete an environment. Its credentials are left in place. Performed on approval.
     RemoveEnvironment {
         environment: String,
@@ -105,6 +117,8 @@ impl Op {
             | Self::Import { base, .. }
             | Self::RemoveCredential { base, .. }
             | Self::RemoveEnvironment { base, .. }
+            | Self::BoundarySet { base, .. }
+            | Self::BoundaryUnset { base, .. }
             | Self::Revalidate { base, .. } => Some(*base),
             Self::Enroll { .. } => None,
         }
@@ -352,6 +366,8 @@ impl Presence {
             | Op::Import { .. }
             | Op::RemoveCredential { .. }
             | Op::RemoveEnvironment { .. }
+            | Op::BoundarySet { .. }
+            | Op::BoundaryUnset { .. }
             | Op::Revalidate { .. } => Accepts::Any,
         };
         let id = presence::new_request_id();
@@ -725,6 +741,23 @@ fn canonical(p: &Pending) -> String {
         Op::RemoveCredential { credential, base } => {
             f += &format!(
                 "op=credential/remove\narg.credential={credential}\nbase={}\n",
+                presence::hex(base)
+            );
+        }
+        Op::BoundarySet {
+            credential,
+            policy,
+            base,
+        } => {
+            f += &format!(
+                "op=boundary/set\narg.credential={credential}\narg.policy={}\nbase={}\n",
+                presence::hex(&presence::sha256(policy.as_bytes())),
+                presence::hex(base)
+            );
+        }
+        Op::BoundaryUnset { credential, base } => {
+            f += &format!(
+                "op=boundary/unset\narg.credential={credential}\nbase={}\n",
                 presence::hex(base)
             );
         }

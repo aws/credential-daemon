@@ -21,6 +21,9 @@ use crate::providers::oauth::AwsWebIdentityProvider;
 use crate::providers::roles_anywhere::RolesAnywhereProvider;
 use crate::providers::sso::SsoProvider;
 use crate::providers::{CredentialProvider, ReauthInput, Renewed, Renewer};
+use credsd_core::credentials::CredentialData;
+use credsd_core::policy::PolicyDocument;
+use credsd_core::providers::scope::{self, Failure, Layer, LayerError};
 
 /// Outcome of a credential lookup, so the HTTP layer can tell three cases apart instead of
 /// collapsing them to one 404: creds to serve, a re-auth the user must run, or an env the
@@ -88,6 +91,40 @@ pub struct CredentialStore {
     /// Run under `bootstrap_lock` before every renewal, since a renewal seals material the
     /// caller's records name (drift-detection Requirement 5.8).
     records_check: RecordsCheck,
+    /// Each bounded credential's narrowed session, beside its base session in `cache` and keyed
+    /// the same way, so a session minted for one role pair is never served for another
+    /// (`scoped-credentials` design Decision 4). Never holds a request-scoped session.
+    bounded: Arc<RwLock<HashMap<CacheKey, BoundedEntry>>>,
+    /// Replaces the regional STS endpoint for scope layers, for tests.
+    sts_endpoint: Option<String>,
+}
+
+/// A bounded session and what it was minted from. Served only while both still hold: the
+/// boundary is the current one, and the base session is the one it narrowed.
+#[derive(Clone)]
+struct BoundedEntry {
+    digest: String,
+    base_access_key: String,
+    creds: Credentials,
+}
+
+/// What [`CredentialStore::serve_scoped`] produced.
+pub enum Scoped {
+    /// Narrowed material. `minted_for_request` when a requested scope was applied, so the
+    /// session belongs to this request alone (`scoped-credentials` Requirement 4.3).
+    Ready {
+        creds: Credentials,
+        minted_for_request: bool,
+    },
+    /// No base session to narrow: the lookup's own outcome, never `Ready`.
+    Base(Lookup),
+    /// A layer failed. `boundary_applied` says whether a boundary layer succeeded before a
+    /// failed requested-scope layer, which decides the remediation (Requirement 5.5).
+    Refused {
+        layer: Layer,
+        error: LayerError,
+        boundary_applied: bool,
+    },
 }
 
 /// The shared drift check for a caller uid, as a renewal runs it; `Err` says why the records are
@@ -133,6 +170,165 @@ const RENEWAL_LOCK_BUDGET: crate::server::write_lock::Budget = crate::server::wr
     hold: std::time::Duration::from_millis(250),
 };
 
+/// The provider for `source`, sealing and reading its material under `data_dir`, or `None` for a
+/// source this build cannot serve. A bootstrap builds one over its staging directory to try a
+/// boundary on the session it just signed in (`scoped-credentials` Requirement 3.8).
+pub(crate) fn build_provider(
+    credential_name: &str,
+    source: &CredentialSource,
+    encryption: &Arc<EncryptionService>,
+    data_dir: std::path::PathBuf,
+) -> Option<Box<dyn CredentialProvider>> {
+    let credential_name = credential_name.to_owned();
+    let encryption = encryption.clone();
+    match source {
+        CredentialSource::AwsIdcSso(sso_cfg) => {
+            let provider = SsoProvider::new(
+                credential_name.clone(),
+                sso_cfg.clone(),
+                encryption.clone(),
+                data_dir.clone(),
+            );
+            return Some(Box::new(provider));
+        }
+        CredentialSource::StaticSecret(cfg) => {
+            let provider = credsd_core::providers::static_secret::StaticSecretProvider::new(
+                credential_name.clone(),
+                cfg.clone(),
+                encryption.clone(),
+                data_dir.clone(),
+            );
+            return Some(Box::new(provider));
+        }
+        CredentialSource::AwsIamUser(cfg) => {
+            let provider = SessionTokenProvider::new(
+                credential_name.clone(),
+                cfg.clone(),
+                encryption.clone(),
+                data_dir.clone(),
+            );
+            return Some(Box::new(provider));
+        }
+        CredentialSource::AwsRolesAnywhere(cfg) => {
+            let provider = RolesAnywhereProvider::new(
+                credential_name.clone(),
+                cfg.clone(),
+                encryption.clone(),
+                data_dir.clone(),
+            );
+            return Some(Box::new(provider));
+        }
+        CredentialSource::AwsWebIdentity(cfg) => {
+            match AwsWebIdentityProvider::new(
+                credential_name.clone(),
+                cfg.clone(),
+                encryption.clone(),
+                data_dir.clone(),
+            ) {
+                Ok(provider) => {
+                    return Some(Box::new(provider));
+                }
+                Err(e) => {
+                    tracing::error!(
+                        credential = %credential_name,
+                        error = %e,
+                        "failed to build HTTP client; credential will be unavailable"
+                    );
+                }
+            }
+        }
+        CredentialSource::AwsLogin(cfg) => {
+            match AwsLoginProvider::new(
+                credential_name.clone(),
+                cfg.clone(),
+                encryption.clone(),
+                data_dir.clone(),
+            ) {
+                Ok(provider) => {
+                    return Some(Box::new(provider));
+                }
+                Err(e) => {
+                    tracing::error!(
+                        credential = %credential_name,
+                        error = %e,
+                        "failed to build HTTP client; credential will be unavailable"
+                    );
+                }
+            }
+        }
+        CredentialSource::Jwt(cfg) => {
+            let provider = credsd_core::providers::jwt::JwtProvider::new(
+                credential_name.clone(),
+                cfg.clone(),
+                encryption.clone(),
+                data_dir.clone(),
+            );
+            return Some(Box::new(provider));
+        }
+        CredentialSource::Oauth(cfg) => {
+            let data_dir = data_dir.clone();
+            match ClientCredentialsProvider::new(
+                credential_name.clone(),
+                cfg.clone(),
+                data_dir,
+                encryption.clone(),
+            ) {
+                Ok(provider) => {
+                    return Some(Box::new(provider));
+                }
+                Err(e) => {
+                    warn!(credential = %credential_name, error = %escape_log(&e), "cannot build OAuth client, skipping")
+                }
+            }
+        }
+        #[cfg(feature = "jwt-bearer")]
+        CredentialSource::JwtBearer(cfg) => {
+            let data_dir = data_dir.clone();
+            match JwtBearerProvider::new(cfg.clone(), encryption.clone(), data_dir) {
+                Ok(provider) => {
+                    warn!(credential = %credential_name, "jwt-bearer is experimental and subject to change");
+                    return Some(Box::new(provider));
+                }
+                Err(e) => {
+                    warn!(credential = %credential_name, error = %escape_log(&e), "cannot build JWT bearer client, skipping")
+                }
+            }
+        }
+        #[cfg(not(feature = "jwt-bearer"))]
+        CredentialSource::JwtBearer(_) => {
+            warn!(credential = %credential_name, "JWT bearer is not in this build, skipping");
+        }
+        CredentialSource::Unsupported => {
+            info!(credential = %credential_name, "credential source not yet implemented, skipping");
+        }
+    }
+    None
+}
+
+/// STS rejected the calling session and no different one could be had: a re-authentication.
+fn invalid_session(bounded: bool) -> Scoped {
+    Scoped::Refused {
+        layer: if bounded {
+            Layer::Boundary
+        } else {
+            Layer::Scope
+        },
+        error: LayerError {
+            failure: Failure::InvalidSession,
+            sts_code: None,
+        },
+        boundary_applied: false,
+    }
+}
+
+/// The access key id of session material, which identifies the base session a bounded one narrowed.
+fn access_key(creds: &Credentials) -> String {
+    match &creds.data {
+        CredentialData::SessionCredentials { access_key, .. } => access_key.clone(),
+        _ => String::new(),
+    }
+}
+
 /// A cached credential may be served only with a minute of margin, so it does not expire in the
 /// caller's hands. No stated expiry means it cannot go stale.
 fn servable(creds: &Credentials) -> bool {
@@ -157,127 +353,9 @@ impl CredentialStore {
         // Build a provider for every defined credential, so any credential is addressable by
         // name.
         for (credential_name, source) in credentials {
-            let credential_name = credential_name.clone();
-            match source {
-                CredentialSource::AwsIdcSso(sso_cfg) => {
-                    let provider = SsoProvider::new(
-                        credential_name.clone(),
-                        sso_cfg.clone(),
-                        encryption.clone(),
-                        caller_root(uid).join("credentials").join(&credential_name),
-                    );
-                    providers.insert(credential_name, Box::new(provider));
-                }
-                CredentialSource::StaticSecret(cfg) => {
-                    let provider = credsd_core::providers::static_secret::StaticSecretProvider::new(
-                        credential_name.clone(),
-                        cfg.clone(),
-                        encryption.clone(),
-                        caller_root(uid).join("credentials").join(&credential_name),
-                    );
-                    providers.insert(credential_name, Box::new(provider));
-                }
-                CredentialSource::AwsIamUser(cfg) => {
-                    let provider = SessionTokenProvider::new(
-                        credential_name.clone(),
-                        cfg.clone(),
-                        encryption.clone(),
-                        caller_root(uid).join("credentials").join(&credential_name),
-                    );
-                    providers.insert(credential_name, Box::new(provider));
-                }
-                CredentialSource::AwsRolesAnywhere(cfg) => {
-                    let provider = RolesAnywhereProvider::new(
-                        credential_name.clone(),
-                        cfg.clone(),
-                        encryption.clone(),
-                        caller_root(uid).join("credentials").join(&credential_name),
-                    );
-                    providers.insert(credential_name, Box::new(provider));
-                }
-                CredentialSource::AwsWebIdentity(cfg) => {
-                    match AwsWebIdentityProvider::new(
-                        credential_name.clone(),
-                        cfg.clone(),
-                        encryption.clone(),
-                        caller_root(uid).join("credentials").join(&credential_name),
-                    ) {
-                        Ok(provider) => {
-                            providers.insert(credential_name, Box::new(provider));
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                credential = %credential_name,
-                                error = %e,
-                                "failed to build HTTP client; credential will be unavailable"
-                            );
-                        }
-                    }
-                }
-                CredentialSource::AwsLogin(cfg) => {
-                    match AwsLoginProvider::new(
-                        credential_name.clone(),
-                        cfg.clone(),
-                        encryption.clone(),
-                        caller_root(uid).join("credentials").join(&credential_name),
-                    ) {
-                        Ok(provider) => {
-                            providers.insert(credential_name, Box::new(provider));
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                credential = %credential_name,
-                                error = %e,
-                                "failed to build HTTP client; credential will be unavailable"
-                            );
-                        }
-                    }
-                }
-                CredentialSource::Jwt(cfg) => {
-                    let provider = credsd_core::providers::jwt::JwtProvider::new(
-                        credential_name.clone(),
-                        cfg.clone(),
-                        encryption.clone(),
-                        caller_root(uid).join("credentials").join(&credential_name),
-                    );
-                    providers.insert(credential_name, Box::new(provider));
-                }
-                CredentialSource::Oauth(cfg) => {
-                    let data_dir = caller_root(uid).join("credentials").join(&credential_name);
-                    match ClientCredentialsProvider::new(
-                        credential_name.clone(),
-                        cfg.clone(),
-                        data_dir,
-                        encryption.clone(),
-                    ) {
-                        Ok(provider) => {
-                            providers.insert(credential_name, Box::new(provider));
-                        }
-                        Err(e) => {
-                            warn!(credential = %credential_name, error = %escape_log(&e), "cannot build OAuth client, skipping")
-                        }
-                    }
-                }
-                #[cfg(feature = "jwt-bearer")]
-                CredentialSource::JwtBearer(cfg) => {
-                    let data_dir = caller_root(uid).join("credentials").join(&credential_name);
-                    match JwtBearerProvider::new(cfg.clone(), encryption.clone(), data_dir) {
-                        Ok(provider) => {
-                            warn!(credential = %credential_name, "jwt-bearer is experimental and subject to change");
-                            providers.insert(credential_name, Box::new(provider));
-                        }
-                        Err(e) => {
-                            warn!(credential = %credential_name, error = %escape_log(&e), "cannot build JWT bearer client, skipping")
-                        }
-                    }
-                }
-                #[cfg(not(feature = "jwt-bearer"))]
-                CredentialSource::JwtBearer(_) => {
-                    warn!(credential = %credential_name, "JWT bearer is not in this build, skipping");
-                }
-                CredentialSource::Unsupported => {
-                    info!(credential = %credential_name, "credential source not yet implemented, skipping");
-                }
+            let data_dir = caller_root(uid).join("credentials").join(credential_name);
+            if let Some(provider) = build_provider(credential_name, source, &encryption, data_dir) {
+                providers.insert(credential_name.clone(), provider);
             }
         }
 
@@ -288,6 +366,179 @@ impl CredentialStore {
             warm_set: Arc::new(warm_set),
             bootstrap_lock,
             records_check,
+            bounded: Arc::new(RwLock::new(HashMap::new())),
+            sts_endpoint: None,
+        }
+    }
+
+    /// The endpoint scope layers go to in place of the regional one, set only by tests.
+    pub fn sts_endpoint(&self) -> Option<&str> {
+        self.sts_endpoint.as_deref()
+    }
+
+    /// Point scope layers at `endpoint` rather than the regional STS endpoint.
+    #[cfg(test)]
+    pub fn with_sts_endpoint(mut self, endpoint: String) -> Self {
+        self.sts_endpoint = Some(endpoint);
+        self
+    }
+
+    /// Serve `credential` narrowed by its `boundary` and then by a requested `scope`, each a
+    /// layer sent to `region`'s STS endpoint (`scoped-credentials` Requirements 2-6). The base
+    /// session is never returned.
+    ///
+    /// When STS rejects the session a layer was called with as invalid or expired, the base
+    /// session is discarded and the whole chain is tried once more, which renews it for a source
+    /// that renews unattended. A second rejection is a re-authentication.
+    pub async fn serve_scoped(
+        &self,
+        uid: u32,
+        credential: &str,
+        pair: Option<(&str, &str)>,
+        boundary: Option<&PolicyDocument>,
+        scope: Option<&PolicyDocument>,
+        region: &str,
+    ) -> Scoped {
+        let key: CacheKey = (
+            uid,
+            credential.to_owned(),
+            pair.map(|(a, r)| (a.to_owned(), r.to_owned())),
+        );
+        let rejected = |s: &Scoped| matches!(s, Scoped::Refused { error, .. } if error.failure == Failure::InvalidSession);
+        let mut served = self.chain(&key, pair, boundary, scope, region, None).await;
+        if rejected(&served) {
+            warn!(credential = %credential, "STS rejected the base session; renewing it once");
+            let spent = self
+                .cache
+                .write()
+                .await
+                .remove(&key)
+                .map(|c| access_key(&c));
+            self.bounded.write().await.remove(&key);
+            served = self
+                .chain(&key, pair, boundary, scope, region, spent.as_deref())
+                .await;
+            match &served {
+                // Nothing to renew from: a source with no unattended renewal is a re-auth.
+                Scoped::Base(Lookup::Unknown | Lookup::ReauthRequired(_)) => {
+                    served = invalid_session(boundary.is_some());
+                }
+                s if rejected(s) => {
+                    self.cache.write().await.remove(&key);
+                }
+                _ => {}
+            }
+        }
+        served
+    }
+
+    async fn chain(
+        &self,
+        key: &CacheKey,
+        pair: Option<(&str, &str)>,
+        boundary: Option<&PolicyDocument>,
+        scope: Option<&PolicyDocument>,
+        region: &str,
+        spent: Option<&str>,
+    ) -> Scoped {
+        let credential = key.1.as_str();
+        let base = match self.get_by_credential(key.0, credential, pair).await {
+            Lookup::Ready(creds) => creds,
+            other => return Scoped::Base(other),
+        };
+        // A renewal that hands back the session STS just rejected, as a source that reloads a
+        // sealed session does, is not sent again: the same request cannot succeed (Requirement 6.2).
+        if spent.is_some_and(|spent| spent == access_key(&base)) {
+            return invalid_session(boundary.is_some());
+        }
+        let target = scope::Target {
+            region,
+            endpoint: self.sts_endpoint.as_deref(),
+        };
+        // How many layers the requested-scope session carries: it sits above the boundary.
+        let (session, scope_layers) = match boundary {
+            Some(boundary) => match self.bounded_session(key, &base, boundary, &target).await {
+                Ok(bounded) => (bounded, 2),
+                Err(error) => {
+                    return Scoped::Refused {
+                        layer: Layer::Boundary,
+                        error,
+                        boundary_applied: false,
+                    }
+                }
+            },
+            None => (base, 1),
+        };
+        let Some(scope_doc) = scope else {
+            return Scoped::Ready {
+                creds: session,
+                minted_for_request: false,
+            };
+        };
+        let description = scope::description(Layer::Scope, credential, scope_doc);
+        match scope::apply(&session, &target, scope_doc, &description, scope_layers).await {
+            Ok(creds) => Scoped::Ready {
+                creds,
+                minted_for_request: true,
+            },
+            Err(error) => Scoped::Refused {
+                layer: Layer::Scope,
+                error,
+                boundary_applied: boundary.is_some(),
+            },
+        }
+    }
+
+    /// The bounded session for `base`: the cached one when it was minted under this boundary from
+    /// this base session, otherwise a fresh layer. When minting fails, a bounded session minted
+    /// under the current boundary stays servable until it expires; it is no broader than what was
+    /// already served (Requirement 6.1). The base session is never served in its place.
+    async fn bounded_session(
+        &self,
+        key: &CacheKey,
+        base: &Credentials,
+        boundary: &PolicyDocument,
+        target: &scope::Target<'_>,
+    ) -> Result<Credentials, LayerError> {
+        let digest = boundary.digest();
+        let base_access_key = access_key(base);
+        let current = self.bounded.read().await.get(key).cloned();
+        if let Some(entry) = current
+            .as_ref()
+            .filter(|e| e.digest == digest && e.base_access_key == base_access_key)
+            .filter(|e| servable(&e.creds))
+        {
+            return Ok(entry.creds.clone());
+        }
+        let description = scope::description(Layer::Boundary, &key.1, boundary);
+        match scope::apply(base, target, boundary, &description, 1).await {
+            Ok(creds) => {
+                let mut bounded = self.bounded.write().await;
+                bounded.retain(|_, e| !e.creds.is_expired());
+                bounded.insert(
+                    key.clone(),
+                    BoundedEntry {
+                        digest,
+                        base_access_key,
+                        creds: creds.clone(),
+                    },
+                );
+                Ok(creds)
+            }
+            Err(error) if error.failure != Failure::InvalidSession => {
+                match current.filter(|e| e.digest == digest && servable(&e.creds)) {
+                    Some(previous) => {
+                        warn!(
+                            credential = %key.1,
+                            reason = error.reason().unwrap_or("unavailable"),
+                            "could not re-mint the bounded session; serving the current one until it expires"
+                        );
+                        Ok(previous.creds)
+                    }
+                    None => Err(error),
+                }
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -865,6 +1116,8 @@ mod tests {
             warm_set: Arc::new(warm_set),
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
             records_check: records_verified(),
+            bounded: Arc::new(RwLock::new(HashMap::new())),
+            sts_endpoint: None,
         }
     }
 
@@ -1104,5 +1357,182 @@ mod tests {
 
         // An undefined credential is Unknown, not a panic.
         assert!(store.get_credential(TEST_UID, "nope").await.is_unknown());
+    }
+
+    /// `scoped-credentials` Requirement 6.2: an expired or invalid calling session is never resent.
+    /// The base session is renewed once and the layers resent only with a different session.
+    mod invalid_session {
+        use super::*;
+
+        struct Sequence(std::sync::Mutex<Vec<&'static str>>);
+        #[async_trait::async_trait]
+        impl crate::providers::Renewer for Sequence {
+            async fn renew(&self) -> crate::error::Result<Renewed> {
+                let mut keys = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                let key = if keys.len() > 1 {
+                    keys.remove(0)
+                } else {
+                    keys[0]
+                };
+                Ok(Renewed::Ready(Credentials::session(
+                    key.into(),
+                    "secret".into(),
+                    "token".into(),
+                    credsd_core::credentials::expires_in_seconds(3600),
+                )))
+            }
+        }
+        struct SequenceProvider(Sequence);
+        impl CredentialProvider for SequenceProvider {
+            fn renewer(&self) -> Option<&dyn crate::providers::Renewer> {
+                Some(&self.0)
+            }
+            fn mode_name(&self) -> &'static str {
+                "sequence"
+            }
+        }
+        struct NoRenewal;
+        impl CredentialProvider for NoRenewal {
+            fn renewer(&self) -> Option<&dyn crate::providers::Renewer> {
+                None
+            }
+            fn mode_name(&self) -> &'static str {
+                "no-renewal"
+            }
+        }
+
+        fn boundary() -> PolicyDocument {
+            PolicyDocument::parse(
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#,
+            )
+            .expect("valid")
+        }
+
+        const EXPIRED: &str = r#"<ErrorResponse><Error><Type>Sender</Type><Code>ExpiredToken</Code><Message>expired</Message></Error></ErrorResponse>"#;
+        const SCOPED: &str = r#"<GetScopedCredentialsResponse><GetScopedCredentialsResult><Credentials><AccessKeyId>ASIABOUNDED</AccessKeyId><SecretAccessKey>s</SecretAccessKey><SessionToken>t</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials><SessionInfo><ScopedSessionId>A:a</ScopedSessionId><Arn>arn:aws:sts::1:assumed-role/D/a</Arn></SessionInfo><ScopedPoliciesCount>1</ScopedPoliciesCount></GetScopedCredentialsResult></GetScopedCredentialsResponse>"#;
+
+        /// STS answering a call signed with `key` with `status` and `body`, `hits` times.
+        async fn answer(
+            server: &mut mockito::ServerGuard,
+            key: &str,
+            status: usize,
+            body: &str,
+            hits: usize,
+        ) -> mockito::Mock {
+            server
+                .mock("POST", "/")
+                .match_header(
+                    "authorization",
+                    mockito::Matcher::Regex(format!("Credential={key}/")),
+                )
+                .with_status(status)
+                .with_header("content-type", "text/xml")
+                .with_body(body)
+                .expect(hits)
+                .create_async()
+                .await
+        }
+
+        fn store(
+            provider: Box<dyn CredentialProvider>,
+            sts: &mockito::ServerGuard,
+        ) -> CredentialStore {
+            store_with_provider("agent", provider).with_sts_endpoint(sts.url())
+        }
+
+        async fn serve(store: &CredentialStore) -> Scoped {
+            store
+                .serve_scoped(
+                    TEST_UID,
+                    "agent",
+                    None,
+                    Some(&boundary()),
+                    None,
+                    "us-west-2",
+                )
+                .await
+        }
+
+        fn served_key(scoped: &Scoped) -> String {
+            match scoped {
+                Scoped::Ready { creds, .. } => crate::credential_store::access_key(creds),
+                Scoped::Base(_) => panic!("expected material, got a lookup outcome"),
+                Scoped::Refused { error, .. } => panic!("expected material, got {error:?}"),
+            }
+        }
+
+        fn is_reauth(scoped: &Scoped) -> bool {
+            matches!(scoped, Scoped::Refused { error, .. } if error.failure == Failure::InvalidSession)
+        }
+
+        #[tokio::test]
+        async fn a_rejected_session_is_renewed_once_and_the_new_one_served() {
+            let mut sts = mockito::Server::new_async().await;
+            let first = answer(&mut sts, "ASIAOLD", 400, EXPIRED, 1).await;
+            let second = answer(&mut sts, "ASIANEW", 200, SCOPED, 1).await;
+            let store = store(
+                Box::new(SequenceProvider(Sequence(std::sync::Mutex::new(vec![
+                    "ASIAOLD", "ASIANEW",
+                ])))),
+                &sts,
+            );
+            assert_eq!(served_key(&serve(&store).await), "ASIABOUNDED");
+            first.assert_async().await;
+            second.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn a_renewal_that_returns_the_rejected_session_is_not_sent_again() {
+            let mut sts = mockito::Server::new_async().await;
+            let only = answer(&mut sts, "ASIASAME", 400, EXPIRED, 1).await;
+            let store = store(
+                Box::new(SequenceProvider(Sequence(std::sync::Mutex::new(vec![
+                    "ASIASAME",
+                ])))),
+                &sts,
+            );
+            assert!(is_reauth(&serve(&store).await));
+            only.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn a_second_rejection_is_a_re_authentication() {
+            let mut sts = mockito::Server::new_async().await;
+            let first = answer(&mut sts, "ASIAOLD", 400, EXPIRED, 1).await;
+            let second = answer(&mut sts, "ASIANEW", 400, EXPIRED, 1).await;
+            let store = store(
+                Box::new(SequenceProvider(Sequence(std::sync::Mutex::new(vec![
+                    "ASIAOLD", "ASIANEW",
+                ])))),
+                &sts,
+            );
+            assert!(is_reauth(&serve(&store).await));
+            first.assert_async().await;
+            second.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn a_source_that_cannot_renew_unattended_is_a_re_authentication() {
+            let mut sts = mockito::Server::new_async().await;
+            let only = answer(&mut sts, "ASIACACHED", 400, EXPIRED, 1).await;
+            let store = store(Box::new(NoRenewal), &sts);
+            store
+                .inject_for_test_async(
+                    TEST_UID,
+                    "agent",
+                    Credentials::session(
+                        "ASIACACHED".into(),
+                        "s".into(),
+                        "t".into(),
+                        credsd_core::credentials::expires_in_seconds(3600),
+                    ),
+                )
+                .await;
+            assert!(
+                is_reauth(&serve(&store).await),
+                "never CREDENTIAL_NOT_FOUND"
+            );
+            only.assert_async().await;
+        }
     }
 }

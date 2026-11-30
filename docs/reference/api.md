@@ -148,22 +148,26 @@ Material for one credential. *Strict.*
 
 | Param | Type | |
 |---|---|---|
-| `credential` | string | required; the credential to serve |
+| `credential` | string | the credential to serve; required unless `environment` is given |
+| `environment` | string | optional; the environment to serve from |
 | `account_id` | string | optional, twelve digits, with `role_name`; `aws-idc-sso` only. The account to mint for in place of the credential's stored one |
 | `role_name` | string | optional, with `account_id`; `aws-idc-sso` only. The role to mint for in place of the stored one |
-| `scope` | any JSON | optional; accepted, not yet applied |
+| `scope` | string: one IAM policy document's text | optional; narrows this response by one more layer, above the credential's boundary. AWS session credentials only |
 | `claim` | `"agentic"` | optional; the caller asserts it is an agent. Unrecognized values are ignored |
 | `request_id` | string | optional |
 
-`credential` is required. Every miss is `CREDENTIAL_NOT_FOUND` with one message. An
-`environment` parameter, including `null`, is invalid params.
+`environment` alone serves the environment's first listed credential. With `credential`, the
+credential must be in the environment, or the request is `-32602`. With no environment table, an
+environment is the credential of that name, so `environment: "dev"` serves the credential `dev`.
+A miss by `credential` is `CREDENTIAL_NOT_FOUND`, and a miss by `environment` is
+`ENVIRONMENT_NOT_FOUND`, each with one message for every cause.
 
 | Result | Type | |
 |---|---|---|
 | `credential` | string | the credential served |
 | `material` | object | tagged on `type`; see below |
 | `expires_at` | RFC 3339 string or `null` | `null` means no stated expiry; always present |
-| `provenance` | `"cached_shared"` \| `"minted_for_request"` | always `cached_shared` today |
+| `provenance` | `"cached_shared"` \| `"minted_for_request"` | `minted_for_request` when `scope` was applied: the session is this request's alone |
 
 | `material.type` | Fields |
 |---|---|
@@ -187,23 +191,40 @@ approval; any other pair is `ROLE_NOT_ALLOWED`. A listed role the user does not 
 → {"jsonrpc":"2.0","id":1,"method":"credential/get","params":{"credential":"sso.acme","account_id":"111111111111","role_name":"ReadOnly"}}
 ```
 
-Errors: `-32602`, `CREDENTIAL_NOT_FOUND`, `REAUTH_REQUIRED`, `ROLE_NOT_ALLOWED`,
-`ROLE_SELECTION_UNSUPPORTED`, `PROVIDER_UNAVAILABLE`, `CONFIG_INVALID`, `INTERNAL`.
+A credential with a [boundary](#boundaryset) is always served narrowed by it, a selected pair's
+session included; its unnarrowed session is never served. `scope` narrows one response further.
+Each is one `sts:GetScopedCredentials` layer, sent to the credential's regional STS endpoint with
+the session below it. A policy is a JSON *string* holding the document's text: the daemon checks
+that text before anything reaches STS — one JSON object, no key repeated at any depth, only
+characters U+0020-U+00FF plus tab, LF and CR, at most 2,048 bytes once compacted with keys
+sorted — and refuses it as `VALIDATION_ERROR` naming the check. A policy given as an object is
+`-32602`. A failed layer serves nothing: the error carries `data.reason`, `data.layer`
+(`boundary` or `scope`), `data.digest`, and a `data.remediation` the client presents as is.
+
+```
+→ {"jsonrpc":"2.0","id":7,"method":"credential/get","params":{"credential":"agent-ro","scope":"{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:ListBucket\",\"Resource\":\"*\"}]}"}}
+```
+
+Errors: `-32602`, `CREDENTIAL_NOT_FOUND`, `ENVIRONMENT_NOT_FOUND`, `REAUTH_REQUIRED`,
+`ROLE_NOT_ALLOWED`, `ROLE_SELECTION_UNSUPPORTED`, `VALIDATION_ERROR`, `SCOPE_DENIED`,
+`SCOPE_UNSUPPORTED_SOURCE`, `PROVIDER_UNAVAILABLE`, `CONFIG_INVALID`, `INTERNAL`.
 
 ### `credential/list`
 
 What credentials exist, with no material. *Strict.*
 
-Params: `tags` (optional), `request_id` (optional). An `environment` parameter, including
-`null`, is invalid. `tags` is a filter object: a string value requires the credential's tag of
-that key to equal it, `null` requires only that the key is present, and a credential must satisfy
-every condition. Keys fold to lowercase as in [`credential/tag`](#credentialtag).
+Params: `environment` (optional), `tags` (optional), `request_id` (optional). `environment`
+keeps only that environment's credentials. With no environment table, an environment is the
+credential of that name, and a name the caller doesn't hold is `ENVIRONMENT_NOT_FOUND`. `tags`
+is a filter object: a string value requires the credential's tag of that key to equal it, `null`
+requires only that the key is present, and a credential must satisfy every condition. Keys fold to lowercase as in [`credential/tag`](#credentialtag).
 
 Result: `credentials`, an array of `{credential, kind, source, status, tags}`, one entry per
 credential. `source` is the credential's source type. `tags` is the credential's full tag set, `{}`
 when it has none.
 
-Errors: `-32602`, `CREDENTIAL_NOT_FOUND` (unauthorized), `CONFIG_INVALID`.
+Errors: `-32602`, `CREDENTIAL_NOT_FOUND` (unauthorized), `ENVIRONMENT_NOT_FOUND` (with
+`environment`), `CONFIG_INVALID`.
 
 ### `credential/remove`
 
@@ -274,6 +295,39 @@ Errors: `-32602` (bad name, a key in both `set` and `unset`, or a result that br
 above; nothing is written); `CREDENTIAL_NOT_FOUND` (unknown or unauthorized); `CONFIG_INVALID`
 (another entry in `credentials.toml` breaks the rules); `INTERNAL`.
 
+### `boundary/set`
+
+Set a credential's boundary policy: every session served for it is narrowed by it. *Strict.*
+Params: `credential`, `policy` (the document's text, checked as `scope` is). AWS session
+credentials only; any other is `SCOPE_UNSUPPORTED_SOURCE`.
+
+The policy is tried with AWS on the credential's session before it is stored. If AWS refuses it,
+nothing is stored and the error says how to fix it. A second, pass-through layer then asks
+whether the boundary itself allows `sts:GetScopedCredentials`. A first boundary is ungated; the
+same policy changes nothing; a different one is `APPROVAL_REQUIRED`, its challenge naming both
+digests and showing the new document. Whether a set is first is decided under the caller's write
+lock.
+
+Result: `{credential, digest, changed, verified, allows_further_scoping}`. `verified` is false when
+there was no session to try it on; `allows_further_scoping` is absent when that was not
+verified.
+
+Errors: `-32602`, `CREDENTIAL_NOT_FOUND`, `VALIDATION_ERROR`, `SCOPE_DENIED`,
+`SCOPE_UNSUPPORTED_SOURCE`, `REAUTH_REQUIRED`, `PROVIDER_UNAVAILABLE`, `APPROVAL_REQUIRED`,
+`CONFIG_DRIFTED`, `CONFIG_INVALID`, `INTERNAL`.
+
+### `boundary/unset`
+
+Remove a credential's boundary. *Strict.* Params: `credential`. `APPROVAL_REQUIRED` when there is
+one; its challenge shows the document and says sessions will carry every permission of the role.
+Result: `{credential, removed}`, `removed` false when there was none.
+
+### `boundary/get`
+
+A credential's boundary. *Strict.* Never gated. Params: `credential`. Result:
+`{credential, policy, digest}`: the document indented with keys sorted, and
+`sha256:<hex>` of its compact form; both `null` when there is none.
+
 ### `credential/bootstrap`
 
 Create or replace a credential. Creates only the credential: no environment is created or
@@ -285,6 +339,7 @@ changed. Streams [progress](#interactive-flows).
 | `name_prefix` | string | `aws_login` only, at most 32 characters; exactly one of this and `credential` |
 | `provider` | object | required; tagged on `type`, below |
 | `tags` | object | optional; key to string value. Given, the tags become exactly this; omitted, a replaced credential keeps its tags |
+| `boundary_policy` | string | optional; a [boundary](#boundaryset), AWS session credentials only. Checked before any sign-in starts and tried with AWS after it; if AWS refuses it, nothing is stored. Omitted, a replaced credential keeps its boundary. One that replaces a different stored boundary needs approval |
 | `request_id` | string | optional |
 
 An `aws_login` bootstrap returns `{credential, identity}`: the final credential name and who
@@ -561,6 +616,7 @@ Numeric codes describe the message. Every domain failure is `-32000` with `data.
 | `data.code` | Meaning | Remediation |
 |---|---|---|
 | `CREDENTIAL_NOT_FOUND` | A credential request missed: no such credential, or the caller is not authorized. One message for every cause, indistinguishable by design | Bootstrap the credential |
+| `ENVIRONMENT_NOT_FOUND` | A request by `environment` missed: no such environment, or the caller is not authorized. One message for every cause, indistinguishable by design | Bootstrap a credential of that name |
 | `REAUTH_REQUIRED` | No valid session | From `credential/get`: `data.credential` and `data.remediation`, the command `creds login --credential <name>` |
 | `WRONG_CREDENTIAL_TYPE` | Material of a kind the projection cannot use. Reserved: no method sends it today, and a client that recognizes it keeps working against a daemon that starts to | Use a credential of the right kind |
 | `ROLE_NOT_ALLOWED` | `credential/get` named an account and role that is neither the credential's stored pair nor in its allowed list | Re-bootstrap the credential with `--allow-role` for that pair |
@@ -577,6 +633,9 @@ Numeric codes describe the message. Every domain failure is `-32000` with `data.
 | `CONFIG_INVALID` | `config.toml` or `credentials.toml` parses but does not validate, for example a tag key that breaks the rules. The message names the credential and key, never a value. Nothing is served or listed | Fix the file, then `creds revalidate` |
 | `INTEGRITY_UNVERIFIABLE` | The caller's integrity record will not open, so neither file can be checked | `creds revalidate`; its approval shows both files in full and replaces the record |
 | `CUSTODY_BROKEN` | Ownership or modes on the integrity record or the enrolled-key registry are wrong. Nothing they govern is served, written, or approved | None. An operator restores ownership and modes and restarts the daemon; a client that retries or re-prompts loops |
+| `VALIDATION_ERROR` | A param was well formed but its content failed a check, such as a policy that repeats a key. `data.reason` names the check (`not_json`, `not_an_object`, `duplicate_key`, `invalid_character`, `too_large`, or STS's `malformed`, `packed_too_large`). Nothing was done | `data.remediation` |
+| `SCOPE_DENIED` | STS refused a boundary or scope layer. `data.reason` is `access_denied`, `depth_exceeded`, or `unexpected_depth`; `data.layer` and `data.digest` say which policy. Nothing was served | `data.remediation`, e.g. allow `sts:GetScopedCredentials` for the role, or remove the boundary |
+| `SCOPE_UNSUPPORTED_SOURCE` | A boundary or a scope named a credential whose source does not produce a temporary AWS session. Never ignored | Drop the policy, or use an AWS session credential |
 | `LOGOUT_UNSUPPORTED_SOURCE` | `credential/logout` named a credential whose source has no sign-in to log out of. Nothing was deleted | `credential/remove` (`creds remove --credential <name>`) |
 
 A client should treat an unrecognized `data.code` as a failure.

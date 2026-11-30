@@ -134,33 +134,49 @@ sudo credsd install --storage-backend file
 
 ### From a published archive
 
-Eight Linux archives are published on
-[Releases](https://github.com/aws/credential-daemon/releases), one per distribution,
-architecture, and TPM linkage:
+Four Linux archives are published on
+[Releases](https://github.com/aws/credential-daemon/releases), one per architecture and TPM
+linkage. Each runs on any glibc 2.17 or later distribution; there is no musl build:
 
 | | x86_64 | aarch64 |
 |---|---|---|
-| Amazon Linux 2023 | `credsd-al2023-x64.tar.gz` | `credsd-al2023-aarch64.tar.gz` |
-| Amazon Linux 2023, TPM | `credsd-al2023-x64-tpm.tar.gz` | `credsd-al2023-aarch64-tpm.tar.gz` |
-| Ubuntu | `credsd-ubuntu-x64.tar.gz` | `credsd-ubuntu-aarch64.tar.gz` |
-| Ubuntu, TPM | `credsd-ubuntu-x64-tpm.tar.gz` | `credsd-ubuntu-aarch64-tpm.tar.gz` |
+| Plain | `credsd-linux-x64.tar.gz` | `credsd-linux-aarch64.tar.gz` |
+| TPM | `credsd-linux-x64-tpm.tar.gz` | `credsd-linux-aarch64-tpm.tar.gz` |
 
-Take a `-tpm` archive on a host with a TPM 2.0 at `/dev/tpmrm0`. Only those carry the `tpm`
-feature. They link the system tpm2-tss libraries — `libtss2-esys.so.0`, `libtss2-mu.so.0`,
-and `libtss2-tctildr.so.0` — so tpm2-tss has to be installed (`tpm2-tss` on AL2023,
-`libtss2-dev` on Ubuntu) and the daemon does not start without it — which is why they are
-separate downloads rather than the default. On Ubuntu each runtime library is its own package
-named after its soname, so those names change between releases; `libtss2-dev` depends on all
-three and is the name that holds across them. A plain archive has no
-hardware-backed backend on Linux, so its only option is `file`, named explicitly and paired
-with full-disk encryption. There is no Amazon Linux 2 archive.
+Only the `-tpm` archives carry the `tpm` feature. They link the system tpm2-tss libraries —
+`libtss2-esys.so.0`, `libtss2-sys.so.1`, `libtss2-mu.so.0`, and `libtss2-tctildr.so.0` — and
+load `libtss2-tcti-device.so.0` when they open the TPM, so tpm2-tss has to be installed
+(`tpm2-tss` on AL2023, `libtss2-dev` on Ubuntu). Without it the daemon does not start, even on a
+host with a TPM, which is why they are separate downloads rather than the default. On Ubuntu
+each runtime library is its own package named after its soname, so those names change between
+releases; `libtss2-dev` depends on all of them and is the name that holds across them. A plain
+archive has no hardware-backed backend on Linux, so its only option is `file`, named explicitly
+and paired with full-disk encryption. There is no Amazon Linux 2 archive.
+
+#### Choosing an archive
+
+An installer that downloads credsd for the host it runs on picks the asset this way:
+
+1. macOS on Apple silicon takes `credsd-macos-aarch64.pkg`. There is no Intel macOS build.
+2. Linux maps the machine to `x64` (`x86_64`) or `aarch64` (`aarch64`, `arm64`). Any other
+   architecture, and any musl-based host, has no build.
+3. Linux takes the `-tpm` archive only when `/dev/tpmrm0` exists **and** all five tpm2-tss
+   libraries above resolve. A TPM with any of them missing takes the plain archive, since the
+   `-tpm` daemon would not start.
+4. The asset is `credsd-<platform>.<ext>`, fetched from
+   `https://github.com/aws/credential-daemon/releases/latest/download/` or, for a fixed release,
+   `.../releases/download/<tag>/`, and verified as below before it is installed.
+
+[`scripts/select-artifact.sh`](../scripts/select-artifact.sh) implements these rules, to run as-is
+or to re-implement; `DOWNLOAD=1` also fetches and verifies the asset. Asset names are part of the
+pre-release preview and can change between releases like everything else here.
 
 Every archive and `SHA256SUMS` carries a detached PGP signature. Verify the signature, then
 the digest:
 
 ```bash
 base=https://github.com/aws/credential-daemon/releases/latest/download
-archive=credsd-ubuntu-x64-tpm.tar.gz
+archive=credsd-linux-x64-tpm.tar.gz
 
 curl -fLO "$base/$archive"
 curl -fLO "$base/$archive.sig"
