@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "creds"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -781,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "credsd-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "credsd-core",
@@ -796,7 +796,7 @@ dependencies = [
 
 [[package]]
 name = "credsd-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "credsd-daemon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
