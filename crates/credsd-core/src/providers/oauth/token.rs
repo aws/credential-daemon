@@ -680,6 +680,36 @@ mod tests {
         Ok(())
     }
 
+    /// An operator-configured IdP endpoint is outside AWS: a marker there would reach no
+    /// AWS-side request record while disclosing credsd's version and install scope to a third
+    /// party. The shared client sets no user agent, so the IdP receives none.
+    #[tokio::test]
+    async fn the_idp_endpoint_receives_no_marker() -> Result<()> {
+        allow_http();
+        crate::user_agent::init_for_tests();
+        let mut server = mockito::Server::new_async().await;
+        let base = server.url();
+        let _m = server
+            .mock("POST", "/token")
+            .match_header("user-agent", Matcher::Missing)
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"access_token":"at","token_type":"Bearer","expires_in":3600}"#)
+            .create_async()
+            .await;
+        let token = exchange_client_credentials(
+            &format!("{}/token", base),
+            "id",
+            ClientCredentialsAuth::Secret("secret"),
+            None,
+            &crate::providers::oauth::http_client()?,
+        )
+        .await?;
+        assert_eq!(token.access_token, "at");
+        _m.assert_async().await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn scope_included_when_some() -> Result<()> {
         allow_http();

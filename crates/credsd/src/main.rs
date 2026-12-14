@@ -132,6 +132,10 @@ enum Commands {
         #[arg(long, global = true, value_name = "POLICY")]
         boundary_policy: Option<String>,
 
+        /// Print the verification URL and code instead of opening a browser.
+        #[arg(long, global = true)]
+        no_browser: bool,
+
         #[command(subcommand)]
         provider: Option<BootstrapProvider>,
     },
@@ -142,6 +146,10 @@ enum Commands {
         /// The credential to re-authenticate.
         #[arg(long, visible_alias = "name")]
         credential: String,
+
+        /// Print the verification URL and code instead of opening a browser.
+        #[arg(long)]
+        no_browser: bool,
     },
     /// Sign a credential out. Its sealed session is deleted and its entry is kept, so `creds
     /// login --credential <name>` signs it in again. Not gated.
@@ -346,6 +354,18 @@ enum BootstrapProvider {
         /// Without this and without `--allow-role`, a re-bootstrap keeps the stored list.
         #[arg(long, conflicts_with = "allow_role")]
         clear_allowed_roles: bool,
+        /// Fixed loopback port for the sign-in's redirect, for a firewall that allows only a known
+        /// port. Without it, an ephemeral port is used.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(
+            credsd_core::providers::oauth::callback::CALLBACK_PORT_MIN as i64
+            ..=credsd_core::providers::oauth::callback::CALLBACK_PORT_MAX as i64
+        ), conflicts_with = "remote")]
+        callback_port: Option<u16>,
+        /// The browser is on another machine: sign in with a device code you approve from any
+        /// device, instead of a redirect to this one. Recorded, so `creds login` reuses it; a
+        /// re-bootstrap without it returns to the default.
+        #[arg(long)]
+        remote: bool,
     },
     /// Bootstrap with a long-term IAM key brokered via sts:GetSessionToken.
     ///
@@ -614,17 +634,29 @@ async fn main() -> ExitCode {
     let succeeded = |r: credsd_core::error::Result<()>| r.map(|()| ExitCode::SUCCESS);
 
     let result = match cli.command {
-        Commands::Login { credential } => succeeded(cmd_login(credential).await),
+        Commands::Login {
+            credential,
+            no_browser,
+        } => succeeded(cmd_login(credential, no_browser).await),
         Commands::Logout { credential } => cmd_logout(credential).await,
         Commands::Bootstrap {
             credential,
             name_prefix,
             tags,
             boundary_policy,
+            no_browser,
             provider,
-        } => {
-            succeeded(cmd_bootstrap(credential, name_prefix, tags, boundary_policy, provider).await)
-        }
+        } => succeeded(
+            cmd_bootstrap(
+                credential,
+                name_prefix,
+                tags,
+                boundary_policy,
+                no_browser,
+                provider,
+            )
+            .await,
+        ),
         Commands::Get {
             credential,
             account,
@@ -685,8 +717,29 @@ async fn main() -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {}", escape_terminal(&e));
+            if let Some(hint) = sign_in_hint(&e) {
+                eprintln!("{hint}");
+            }
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The remedy line `creds` adds for an `aws-idc-sso` sign-in failure, keyed on `data.reason` and
+/// never on the message (`aws-idc-sso-sign-in` Requirements 7.4 and 7.5).
+fn sign_in_hint(e: &credsd_core::error::DaemonError) -> Option<&'static str> {
+    let credsd_core::error::DaemonError::SignInFailed { reason, .. } = e else {
+        return None;
+    };
+    use credsd_core::rpc::{REASON_AUTH_CODE_REFUSED, REASON_REDIRECT_TIMEOUT};
+    match reason.as_str() {
+        REASON_AUTH_CODE_REFUSED => {
+            Some("To sign in with a device code instead, run the bootstrap again with --remote.")
+        }
+        REASON_REDIRECT_TIMEOUT => {
+            Some("If the browser is on another device, run the bootstrap again with --remote.")
+        }
+        _ => None,
     }
 }
 
@@ -770,7 +823,8 @@ async fn cmd_import(_source: ImportSourceCmd) -> credsd_core::error::Result<()> 
 /// `credsd bootstrap` — thin relay to `profile/bootstrap` on the daemon.
 ///
 /// Sends the provider params (reading any secrets from the terminal, never argv) and drives the
-/// streaming notifications interactively: `device_code` opens the browser and shows the code,
+/// streaming notifications interactively: `device_code` shows the code and, unless
+/// `--no-browser`, opens the browser,
 /// `select_account`/`select_role` prompt stdin and send a respond notification, `polling` is
 /// silent. When no provider is given, re-authenticates via `profile/login` (same daemon RPC).
 #[cfg(unix)]
@@ -779,6 +833,7 @@ async fn cmd_bootstrap(
     name_prefix: Option<String>,
     tags: Vec<(String, String)>,
     boundary_policy: Option<String>,
+    no_browser: bool,
     provider: Option<BootstrapProvider>,
 ) -> credsd_core::error::Result<()> {
     use credsd_client::{ProfileBootstrapParams, ProfileLoginParams};
@@ -807,7 +862,7 @@ async fn cmd_bootstrap(
                 credential,
                 request_id: None,
             };
-            send_login_rpc(&socket, &params).await
+            send_login_rpc(&socket, &params, no_browser).await
         }
         Some(p) => {
             let boundary_policy = boundary_policy
@@ -823,7 +878,7 @@ async fn cmd_bootstrap(
                 tags,
                 request_id: None,
             };
-            let result = send_bootstrap_rpc(&socket, &params).await?;
+            let result = send_bootstrap_rpc(&socket, &params, no_browser).await?;
             if let Some(boundary) = &result.boundary {
                 let verified = if boundary.verified {
                     "verified with AWS"
@@ -851,6 +906,16 @@ async fn cmd_bootstrap(
                     credsd_core::log::escape_terminal(&who.account)
                 );
             }
+            if let (Some(name), Some(account_id), Some(role_name)) =
+                (&result.credential, &result.account_id, &result.role_name)
+            {
+                eprintln!(
+                    "Saved credential '{}' for role {} in account {}.",
+                    credsd_core::log::escape_terminal(name),
+                    credsd_core::log::escape_terminal(role_name),
+                    credsd_core::log::escape_terminal(account_id)
+                );
+            }
             Ok(())
         }
     }
@@ -862,6 +927,7 @@ async fn cmd_bootstrap(
     _name_prefix: Option<String>,
     _tags: Vec<(String, String)>,
     _boundary_policy: Option<String>,
+    _no_browser: bool,
     _provider: Option<BootstrapProvider>,
 ) -> credsd_core::error::Result<()> {
     Err(credsd_core::error::DaemonError::config(
@@ -871,7 +937,7 @@ async fn cmd_bootstrap(
 
 /// `creds login` — thin relay to `credential/login` on the daemon.
 #[cfg(unix)]
-async fn cmd_login(credential: String) -> credsd_core::error::Result<()> {
+async fn cmd_login(credential: String, no_browser: bool) -> credsd_core::error::Result<()> {
     use credsd_client::ProfileLoginParams;
     use credsd_core::config::platform;
 
@@ -880,11 +946,11 @@ async fn cmd_login(credential: String) -> credsd_core::error::Result<()> {
         credential,
         request_id: None,
     };
-    send_login_rpc(&socket, &params).await
+    send_login_rpc(&socket, &params, no_browser).await
 }
 
 #[cfg(not(unix))]
-async fn cmd_login(_credential: String) -> credsd_core::error::Result<()> {
+async fn cmd_login(_credential: String, _no_browser: bool) -> credsd_core::error::Result<()> {
     Err(credsd_core::error::DaemonError::config(
         "a running daemon is not yet supported on this platform",
     ))
@@ -1046,6 +1112,8 @@ fn build_provider_params(
             identity_type,
             allow_role,
             clear_allowed_roles,
+            callback_port,
+            remote,
         } => Ok(ProviderParams::AwsIdcSso(ProviderParamsSso {
             start_url,
             sso_region,
@@ -1061,6 +1129,8 @@ fn build_provider_params(
             } else {
                 Some(allow_role)
             },
+            remote,
+            callback_port,
         })),
 
         BootstrapProvider::AwsIamUser {
@@ -1289,15 +1359,17 @@ fn identity_type_str(t: Option<CliIdentityType>) -> Option<String> {
 async fn send_bootstrap_rpc(
     socket: &std::path::Path,
     params: &credsd_client::ProfileBootstrapParams,
+    no_browser: bool,
 ) -> credsd_core::error::Result<credsd_client::BootstrapResult> {
     use credsd_core::error::DaemonError;
-    match credsd_client::bootstrap(socket, params, &StdinBootstrapHandler).await {
+    let handler = StdinBootstrapHandler { no_browser };
+    match credsd_client::bootstrap(socket, params, &handler).await {
         // Overwriting an existing credential is gated. Approving grants one re-send of these
         // exact params, so a Touch ID approval here retries at once; anything else leaves the
         // user to approve elsewhere and re-run, and nothing has been written in the meantime.
         Err(DaemonError::ApprovalRequired(challenge)) => {
             if presence::satisfy(&challenge).await? {
-                credsd_client::bootstrap(socket, params, &StdinBootstrapHandler).await
+                credsd_client::bootstrap(socket, params, &handler).await
             } else {
                 Err(DaemonError::config(format!(
                     "not applied: approve request {}, then re-run this bootstrap",
@@ -1314,8 +1386,9 @@ async fn send_bootstrap_rpc(
 async fn send_login_rpc(
     socket: &std::path::Path,
     params: &credsd_client::ProfileLoginParams,
+    no_browser: bool,
 ) -> credsd_core::error::Result<()> {
-    credsd_client::login(socket, params, &StdinBootstrapHandler).await
+    credsd_client::login(socket, params, &StdinBootstrapHandler { no_browser }).await
 }
 
 /// Interactive `BootstrapHandler` that drives SSO/MFA flows from stdin/stdout.
@@ -1323,27 +1396,33 @@ async fn send_login_rpc(
 /// Implements [`credsd_client::BootstrapHandler`]: selection methods block in-place
 /// so they can be called synchronously from within an async task without spawning.
 #[cfg(unix)]
-struct StdinBootstrapHandler;
+struct StdinBootstrapHandler {
+    no_browser: bool,
+}
 
 #[cfg(unix)]
 impl credsd_client::BootstrapHandler for StdinBootstrapHandler {
     fn device_code(&self, uri: &str, code: &str) {
-        eprintln!("\nOpening browser for SSO authentication...");
-        eprintln!(
-            "If the browser doesn't open, visit: {}",
-            credsd_core::log::escape_log(uri)
-        );
+        if self.no_browser {
+            eprintln!("\nVisit: {}", credsd_core::log::escape_log(uri));
+        } else {
+            eprintln!("\nOpening browser for SSO authentication...");
+            eprintln!(
+                "If the browser doesn't open, visit: {}",
+                credsd_core::log::escape_log(uri)
+            );
+        }
         eprintln!(
             "Enter this code when prompted: {}\n",
             credsd_core::log::escape_log(code)
         );
-        if reqwest::Url::parse(uri).is_ok_and(|u| u.scheme() == "https") {
-            let _ = open::that(uri);
-        } else {
+        if !reqwest::Url::parse(uri).is_ok_and(|u| u.scheme() == "https") {
             eprintln!(
                 "creds: verification URI is not HTTPS, open manually: {}",
                 credsd_core::log::escape_log(uri)
             );
+        } else if !self.no_browser {
+            let _ = open::that(uri);
         }
     }
 
@@ -1399,6 +1478,23 @@ impl credsd_client::BootstrapHandler for StdinBootstrapHandler {
         choose_option_sync(&options).map_err(|e| e.to_string())
     }
 
+    fn enter_account_id(&self, reason: &str, detail: Option<&str>) -> Result<String, String> {
+        entered("Account id (12 digits): ", reason, detail)
+    }
+
+    fn enter_role_name(
+        &self,
+        reason: &str,
+        account_id: &str,
+        detail: Option<&str>,
+    ) -> Result<String, String> {
+        entered(
+            &format!("Role name in account {}: ", escape_terminal(account_id)),
+            reason,
+            detail,
+        )
+    }
+
     fn mfa_code(&self, _serial: &str) -> Result<String, String> {
         use std::io::Write as _;
         eprint!("MFA code: ");
@@ -1410,6 +1506,36 @@ impl credsd_client::BootstrapHandler for StdinBootstrapHandler {
         }
         Ok(code)
     }
+}
+
+/// One value typed in place of a list the daemon could not offer, with the reason it could not
+/// (`aws-idc-sso-sign-in` 7.6): this program's own words for the step's classed reason, and
+/// Identity Center's text where the step carried one, which is remote and so escaped.
+#[cfg(unix)]
+fn entered(prompt: &str, reason: &str, detail: Option<&str>) -> Result<String, String> {
+    use std::io::Write as _;
+    eprintln!(
+        "\n{}",
+        match reason {
+            credsd_core::rpc::REASON_LISTING_REFUSED =>
+                "Identity Center refused to list this sign-in's accounts and roles.",
+            credsd_core::rpc::REASON_LISTING_UNAVAILABLE =>
+                "Identity Center could not be reached to list this sign-in's accounts and roles.",
+            _ => "Identity Center would not list this sign-in's accounts and roles.",
+        }
+    );
+    if let Some(detail) = detail {
+        eprintln!("{}", escape_terminal(detail));
+    }
+    eprint!("{prompt}");
+    std::io::stderr().flush().ok();
+    let value = tokio::task::block_in_place(read_line_stdin)
+        .trim()
+        .to_owned();
+    if value.is_empty() {
+        return Err("nothing entered; sign-in cancelled".to_owned());
+    }
+    Ok(value)
 }
 
 /// Synchronous counterpart to the former `choose_option`. Uses `block_in_place` for the
@@ -1549,7 +1675,7 @@ async fn cmd_get(
                 credential: credential.clone(),
                 request_id: None,
             };
-            send_login_rpc(&socket, &login_params).await?;
+            send_login_rpc(&socket, &login_params, false).await?;
             fetch().await?
         }
         Err(e) => return Err(e),
@@ -2359,6 +2485,73 @@ mod tests {
         );
     }
 
+    /// `aws-idc-sso-sign-in` 7.3: `--remote` and `--callback-port` reach the request, and the two
+    /// together are refused before the daemon is contacted.
+    #[test]
+    fn bootstrap_aws_idc_sso_takes_remote_or_a_callback_port() {
+        let sso = |extra: &[&str]| {
+            let mut argv = vec![
+                "credsd",
+                "bootstrap",
+                "--credential",
+                "work",
+                "aws-idc-sso",
+                "--start-url",
+                "https://example.awsapps.com/start",
+                "--sso-region",
+                "us-east-1",
+            ];
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(argv)
+        };
+        let flow = |extra: &[&str]| match sso(extra).unwrap().command {
+            Commands::Bootstrap {
+                provider:
+                    Some(BootstrapProvider::AwsIdcSso {
+                        remote,
+                        callback_port,
+                        ..
+                    }),
+                ..
+            } => (remote, callback_port),
+            other => panic!("expected aws-idc-sso, got {other:?}"),
+        };
+        assert_eq!(flow(&[]), (false, None));
+        assert_eq!(flow(&["--remote"]), (true, None));
+        assert_eq!(flow(&["--callback-port", "8400"]), (false, Some(8400)));
+        assert_eq!(
+            sso(&["--remote", "--callback-port", "8400"])
+                .err()
+                .expect("remote with a callback port must not parse")
+                .kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+        assert!(
+            sso(&["--callback-port", "80"]).is_err(),
+            "a privileged port"
+        );
+    }
+
+    /// `aws-idc-sso-sign-in` 7.4 and 7.5: the `--remote` hint is keyed on `data.reason`, never on
+    /// the message, so the same words without the reason get no hint.
+    #[test]
+    fn the_remote_hint_follows_the_reason_alone() {
+        use credsd_core::error::DaemonError;
+        let failed = |reason: &str| DaemonError::SignInFailed {
+            message: "anything".into(),
+            reason: reason.into(),
+        };
+        assert!(sign_in_hint(&failed("auth_code_refused")).is_some_and(|h| h.contains("--remote")));
+        assert!(sign_in_hint(&failed("redirect_timeout")).is_some_and(|h| h.contains("--remote")));
+        assert_eq!(sign_in_hint(&failed("something_else")), None);
+        assert_eq!(
+            sign_in_hint(&DaemonError::remote(
+                "OAuth login timed out waiting for the browser redirect (5 minutes)"
+            )),
+            None
+        );
+    }
+
     /// A remote login binds no listener, so a fixed callback port would record a redirect URI
     /// nothing uses. Rejecting the pair at parse time says so before the browser is involved.
     #[test]
@@ -2669,8 +2862,53 @@ mod tests {
     #[test]
     fn login_names_one_credential() {
         match parse(&["login", "--credential", "work"]) {
-            Commands::Login { credential } => assert_eq!(credential, "work"),
+            Commands::Login {
+                credential,
+                no_browser,
+            } => {
+                assert_eq!(credential, "work");
+                assert!(!no_browser);
+            }
             _ => panic!("expected Login"),
+        }
+        match parse(&["login", "--credential", "work", "--no-browser"]) {
+            Commands::Login { no_browser, .. } => assert!(no_browser),
+            _ => panic!("expected Login"),
+        }
+    }
+
+    /// `--no-browser` is global on `bootstrap`, so it parses after the provider name as well as
+    /// before it.
+    #[test]
+    fn bootstrap_takes_no_browser_after_the_provider() {
+        for argv in [
+            &[
+                "bootstrap",
+                "--credential",
+                "work",
+                "--no-browser",
+                "aws-idc-sso",
+                "--start-url",
+                "https://example.awsapps.com/start",
+                "--sso-region",
+                "us-east-1",
+            ][..],
+            &[
+                "bootstrap",
+                "--credential",
+                "work",
+                "aws-idc-sso",
+                "--start-url",
+                "https://example.awsapps.com/start",
+                "--sso-region",
+                "us-east-1",
+                "--no-browser",
+            ],
+        ] {
+            match parse(argv) {
+                Commands::Bootstrap { no_browser, .. } => assert!(no_browser, "{argv:?}"),
+                _ => panic!("expected Bootstrap"),
+            }
         }
     }
 

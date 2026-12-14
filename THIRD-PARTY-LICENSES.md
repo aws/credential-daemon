@@ -433,13 +433,14 @@ Used by:
 - cmov 0.5.4
 - ctutils 0.4.2
 - flagset 0.4.7
+- linux-keyutils 0.2.6
 - picky-asn1-der 0.5.6
 - picky-asn1-x509 0.15.4
 - picky-asn1 0.10.1
 - tss-esapi-sys 0.6.0
 - tss-esapi 7.7.0
 - utf8_iter 1.0.4
-- zeroize 1.9.1
+- zeroize 1.9.2
 - zeroize_derive 1.5.0
 
 ```text
@@ -1377,9 +1378,9 @@ Used by:
 
 Used by:
 
-- clap 4.6.7
-- clap_builder 4.6.7
-- clap_derive 4.6.7
+- clap 4.6.10
+- clap_builder 4.6.10
+- clap_derive 4.6.9
 
 ```text
                                  Apache License
@@ -1818,9 +1819,9 @@ Used by:
 
 Used by:
 
-- aws-sdk-sso 1.111.0
-- aws-sdk-ssooidc 1.113.0
-- aws-sdk-sts 1.128.0
+- aws-sdk-sso 1.123.0
+- aws-sdk-ssooidc 1.125.0
+- aws-sdk-sts 1.130.0
 
 ```text
                                 Apache License
@@ -2670,7 +2671,6 @@ limitations under the License.
 
 Used by:
 
-- http 0.2.12
 - http 1.5.0
 
 ```text
@@ -3787,7 +3787,7 @@ Used by:
 - tempfile 3.27.0
 - thread_local 1.1.10
 - url 2.5.8
-- uuid 1.29.0
+- uuid 1.29.3
 - xmlparser 0.13.6
 
 ```text
@@ -4019,7 +4019,7 @@ Used by:
 - spki 0.7.3
 - spki 0.8.1
 - x509-cert 0.2.5
-- x509-cert 0.3.0
+- x509-cert 0.3.1
 
 ```text
                               Apache License
@@ -4231,7 +4231,6 @@ limitations under the License.
 Used by:
 
 - getrandom 0.2.17
-- getrandom 0.3.4
 - getrandom 0.4.3
 
 ```text
@@ -4932,14 +4931,12 @@ Used by:
 - aws-smithy-async 1.3.1
 - aws-smithy-http-client 1.5.3
 - aws-smithy-http 0.64.3
-- aws-smithy-json 0.63.1
 - aws-smithy-json 0.65.1
 - aws-smithy-observability 0.3.1
 - aws-smithy-query 0.64.0
 - aws-smithy-runtime-api-macros 1.2.0
 - aws-smithy-runtime-api 1.22.1
 - aws-smithy-runtime 1.16.4
-- aws-smithy-schema 0.2.1
 - aws-smithy-schema 1.2.0
 - aws-smithy-types 1.9.5
 - aws-smithy-xml 0.64.1
@@ -4947,12 +4944,11 @@ Used by:
 - dunce 1.0.5
 - itoa 1.0.18
 - libc 0.2.191
-- linux-keyutils 0.2.5
 - num-conv 0.2.2
 - pin-project-lite 0.2.17
 - proc-macro2 1.0.107
 - quote 1.0.47
-- rpassword 7.5.4
+- rpassword 7.5.5
 - rtoolbox 0.0.6
 - rustversion 1.0.23
 - ryu 1.0.23
@@ -4965,7 +4961,7 @@ Used by:
 - serde_urlencoded 0.7.1
 - shlex 2.0.1
 - syn 2.0.119
-- syn 3.0.4
+- syn 3.0.10
 - sync_wrapper 1.0.2
 - thiserror-impl 2.0.21
 - thiserror 2.0.21

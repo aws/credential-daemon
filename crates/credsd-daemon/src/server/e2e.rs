@@ -93,6 +93,12 @@ impl Harness {
     /// encryption key rather than the platform keystore — a test must not touch the operator's
     /// keychain, and the key's provenance is irrelevant to every layer under test.
     async fn start() -> Self {
+        Self::start_with_sts(None).await
+    }
+
+    /// [`Harness::start`], naming new material's Principal at `sts` rather than at the closed port
+    /// every test daemon starts on.
+    async fn start_with_sts(sts: Option<String>) -> Self {
         let lock = DATA_DIR_ENV_LOCK.lock().await;
         let prev = std::env::var_os("CREDSD_DATA_DIR");
         let dir = tempfile::tempdir().expect("tempdir");
@@ -111,12 +117,15 @@ impl Harness {
         let encryption =
             Arc::new(EncryptionService::new(generate_key().expect("key")).expect("encryption"));
         let callers = platform::callers_dir();
-        let daemon = Daemon::new(
+        let mut daemon = Daemon::new(
             encryption,
             callers.clone(),
             crate::server::presence::RegistryCustody::beside(&callers),
             crate::server::integrity::IntegrityCustody::beside(&callers),
         );
+        if sts.is_some() {
+            daemon.sts_endpoint = sts;
+        }
 
         let served = daemon.clone();
         tokio::spawn(async move {
@@ -151,9 +160,35 @@ impl Harness {
             .expect("bootstrap")
     }
 
-    /// An MFA-bearing iam-user credential. Bootstrap seals the long-term key pair locally with no
-    /// network call; `login` on it blocks in `await_selection` waiting for an MFA code, which is
-    /// the only way to hold a login open from a test without standing up an IdP.
+    /// An `aws-iam-user` bootstrap of `access_key_id`, returning the daemon's answer.
+    async fn try_bootstrap_iam_user(
+        &self,
+        credential: &str,
+        access_key_id: &str,
+    ) -> credsd_core::error::Result<OkResult> {
+        let params = ProfileBootstrapParams {
+            boundary_policy: None,
+            tags: None,
+            credential: Some(credential.to_owned()),
+            name_prefix: None,
+            request_id: None,
+            provider: ProviderParams::AwsIamUser(ProviderParamsIamUser {
+                access_key_id: access_key_id.to_owned(),
+                secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned(),
+                region: "us-west-2".to_owned(),
+                duration_seconds: None,
+                mfa_serial: None,
+                identity_type: None,
+            }),
+        };
+        self.call(METHOD_CREDENTIAL_BOOTSTRAP, &params, credential)
+            .await
+    }
+
+    /// An MFA-bearing iam-user credential. Bootstrap seals the long-term key pair locally, and
+    /// names its Principal at a closed port, which fails at once; `login` on it blocks in
+    /// `await_selection` waiting for an MFA code, which is the only way to hold a login open from a
+    /// test without standing up an IdP.
     async fn bootstrap_iam_user_with_mfa(&self, env: &str) -> OkResult {
         let params = ProfileBootstrapParams {
             boundary_policy: None,
@@ -366,16 +401,20 @@ impl Harness {
         self.approve_as_root(&challenge.id).await.expect("approve");
     }
 
-    /// The source type `credentials.toml` records for `credential`, read through the daemon's own
+    /// The source `credentials.toml` records for `credential`, read through the daemon's own
     /// loader rather than a manifest, which is not dispatched.
-    fn source_of(&self, credential: &str) -> CredentialSourceType {
+    fn stored(&self, credential: &str) -> credsd_core::config::credentials::CredentialSource {
         let root = platform::caller_root(nix::unistd::getuid().as_raw());
         let (_, credentials) =
             credsd_core::config::DaemonConfig::load_from(&root).expect("load caller config");
         credentials
             .get(credential)
             .unwrap_or_else(|| panic!("{credential} is not in credentials.toml"))
-            .source_type()
+            .clone()
+    }
+
+    fn source_of(&self, credential: &str) -> CredentialSourceType {
+        self.stored(credential).source_type()
     }
 
     async fn describe(&self, env: &str) -> ProfileManifest {
@@ -653,6 +692,8 @@ async fn changing_the_allowed_roles_needs_presence_for_exactly_that_list() {
                     })
                     .collect(),
             ),
+            remote: false,
+            callback_port: None,
         }),
     };
     let wanted = [("222222222222", "ReadOnly"), ("333333333333", "Admin")];
@@ -1443,9 +1484,11 @@ async fn an_expired_jwt_fails_with_the_reseal_instruction() {
     let h = Harness::start().await;
     // Sealed while still valid, then expired by the time it is served. `-1` would be refused at
     // seal time (persist_token validates), which is a different property — asserted in the
-    // provider's own tests.
-    h.bootstrap_jwt("gh", &jwt_expiring_in(1), None).await;
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    // provider's own tests. The expiry is checked against the wall clock, so tokio's clock cannot
+    // stand in for the wait, and the window has to outlast the bootstrap itself: at one second a
+    // loaded runner expires the token before the bootstrap that must seal it valid returns.
+    h.bootstrap_jwt("gh", &jwt_expiring_in(3), None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(3100)).await;
 
     let err = h
         .get("gh")
@@ -2526,29 +2569,59 @@ async fn an_import_challenge_names_the_incoming_access_key() {
     );
 }
 
-/// Nothing validates `access_key_id`'s shape before it reaches the challenge, so an ESC byte in
-/// it must not reach the approver's terminal, or the displayed key could be made to look
-/// different from the key actually imported.
+/// An access key ID no request header can carry is one profile's defect, so import skips that
+/// profile with a reason, before any challenge is built, and the loop goes on to the next profile
+/// (`aws-identity-replace` Requirement 1.4, `client-storage-delegation` 2.4). The reason must not
+/// echo the key ID: an ESC byte could make the terminal show a different key. Every byte that is
+/// not ASCII graphic is tried, real run and dry run alike.
 #[tokio::test]
-async fn an_import_challenge_escapes_control_characters_in_the_access_key() {
+async fn an_import_skips_an_unsignable_access_key_before_any_challenge() {
     let h = Harness::start().await;
     leave_sealed_data("prod");
 
-    let params = ImportParams {
-        profile: import_profile_keyed("prod", "AKIA\x1b[2JEXAMPLE"),
-        dry_run: false,
-    };
-    let gated: credsd_core::error::Result<ImportOutcome> =
-        h.call(METHOD_CREDENTIAL_IMPORT, &params, "import").await;
-    let challenge = match gated {
-        Err(credsd_core::error::DaemonError::ApprovalRequired(c)) => *c,
-        Err(other) => panic!("expected APPROVAL_REQUIRED, got {other}"),
-        Ok(_) => panic!("expected APPROVAL_REQUIRED, but the import was performed"),
-    };
+    let bad = (0u8..=0x7f)
+        .filter(|b| !b.is_ascii_graphic())
+        .map(|b| format!("AKIA{}EXAMPLE", b as char))
+        .chain(["".to_owned(), "AKIA\u{e9}EXAMPLE".to_owned()]);
+    for key in bad {
+        for dry_run in [false, true] {
+            let params = ImportParams {
+                profile: import_profile_keyed("prod", &key),
+                dry_run,
+            };
+            let outcome: ImportOutcome = h
+                .call(METHOD_CREDENTIAL_IMPORT, &params, "import")
+                .await
+                .unwrap_or_else(|e| panic!("{key:?} dry_run={dry_run}: expected a skip, got {e}"));
+            let want = if dry_run {
+                ImportStatus::WouldSkip
+            } else {
+                ImportStatus::Skipped
+            };
+            assert_eq!(outcome.status, want, "{key:?}");
+            let reason = outcome.reason.unwrap_or_default();
+            assert!(reason.contains("access_key_id"), "{reason}");
+            assert!(key.is_empty() || !reason.contains(&key), "{reason:?}");
+        }
+    }
+    // Nothing written for the skipped profile: its directory holds only what was left there.
+    let left: Vec<_> = std::fs::read_dir(sealed_dir("prod"))
+        .expect("sealed dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert_eq!(left, ["left-behind.enc"]);
+    assert_eq!(
+        h.import(vec![import_profile("next")], false).await.outcomes[0].status,
+        ImportStatus::Imported,
+        "the next profile still imports"
+    );
+    let entries = std::fs::read_to_string(
+        platform::caller_root(nix::unistd::getuid().as_raw()).join("credentials.toml"),
+    )
+    .expect("credentials.toml");
     assert!(
-        !challenge.description.contains('\x1b'),
-        "{:?}",
-        challenge.description
+        entries.contains("next") && !entries.contains("prod"),
+        "{entries}"
     );
 }
 
@@ -2837,6 +2910,417 @@ async fn an_aws_login_resign_in_is_gated_only_when_the_identity_changes() {
     assert_eq!(err.domain_code(), Some(DomainCode::IdentityMismatch));
 }
 
+/// `aws-iam-user` and `aws-roles-anywhere` replace as `aws-login` does (`aws-identity-replace`
+/// Requirement 2): ungated only when the settings are unchanged and the new material's Principal
+/// (account and role or user, never the session) is the one on record; gated for another
+/// Principal, no record, a failed lookup, or changed settings. A failed lookup is treated as a
+/// mismatch, no worse: one approval lets the re-run replace. `aws-web-identity` records nobody, so
+/// every replace of it stays gated. Each case runs against a fresh credential, so no case depends
+/// on the order the others ran in.
+#[tokio::test]
+async fn an_aws_source_replace_is_gated_only_when_the_principal_or_settings_change() {
+    use crate::server::bootstrap::{commit_bootstrap, Gate, Staged, Staging, Subject};
+    use crate::server::routes::{CallerAuth, PeerInfo};
+    use credsd_core::config::credentials::CredentialSource;
+    use credsd_core::config::{
+        AwsWebIdentityConfig, IamUserConfig, IdentityType, RolesAnywhereConfig,
+    };
+    use credsd_core::providers::aws_login::{parse_caller_arn, Identity, IDENTITY_FILE};
+    use credsd_core::rpc::DomainCode;
+
+    // The source as first stored (`variant` 0), with one setting changed (1), and with one
+    // setting left out (2). A setting left out means none, not the stored one, so dropping
+    // `mfa_serial` is a change a replace must disclose like any other.
+    let iam = |variant: u8| {
+        CredentialSource::AwsIamUser(IamUserConfig {
+            region: if variant == 1 {
+                "us-west-2"
+            } else {
+                "us-east-1"
+            }
+            .to_owned(),
+            duration_seconds: None,
+            mfa_serial: (variant != 2).then(|| "arn:aws:iam::111111111111:mfa/ci".to_owned()),
+            identity_type: IdentityType::Human,
+        })
+    };
+    let ra = |variant: u8| {
+        CredentialSource::AwsRolesAnywhere(RolesAnywhereConfig {
+            trust_anchor_arn: "arn:aws:rolesanywhere:us-east-1:111111111111:trust-anchor/ta".into(),
+            profile_arn: "arn:aws:rolesanywhere:us-east-1:111111111111:profile/p".into(),
+            role_arn: "arn:aws:iam::111111111111:role/Deploy".into(),
+            region: None,
+            duration_seconds: [Some(3600), Some(900), None][variant as usize],
+            role_session_name: None,
+            endpoint_url: None,
+            identity_type: IdentityType::Human,
+        })
+    };
+    let web = |_: u8| {
+        CredentialSource::AwsWebIdentity(AwsWebIdentityConfig {
+            authorization_endpoint: Some("https://idp.example/authorize".into()),
+            token_endpoint: Some("https://idp.example/token".into()),
+            client_id: Some("client".into()),
+            scopes: vec![],
+            role_arn: "arn:aws:iam::111111111111:role/Deploy".into(),
+            region: "us-east-1".into(),
+            duration_seconds: None,
+            role_session_name: None,
+            callback_port: None,
+            identity_type: IdentityType::Human,
+        })
+    };
+    let who = |arn: &str| parse_caller_arn(arn).expect("arn");
+    let user = |name: &str, account: &str| who(&format!("arn:aws:iam::{account}:user/{name}"));
+    let role = |name: &str, session: &str, account: &str| {
+        who(&format!(
+            "arn:aws:sts::{account}:assumed-role/{name}/{session}"
+        ))
+    };
+
+    // (kind, source, exempt, the Principal on record, the same Principal again, other Principals)
+    type Case<'a> = (
+        &'a str,
+        Box<dyn Fn(u8) -> CredentialSource>,
+        bool,
+        Identity,
+        Identity,
+        Vec<Identity>,
+    );
+    let cases: Vec<Case<'_>> = vec![
+        (
+            "aws-iam-user",
+            Box::new(iam),
+            true,
+            user("ci", "111111111111"),
+            user("ci", "111111111111"),
+            vec![user("ci", "222222222222"), user("deploy", "111111111111")],
+        ),
+        (
+            // Another certificate for the same account and role is the same Principal, whatever
+            // its session is called.
+            "aws-roles-anywhere",
+            Box::new(ra),
+            true,
+            role("Deploy", "a", "111111111111"),
+            role("Deploy", "b", "111111111111"),
+            vec![
+                role("Deploy", "a", "222222222222"),
+                role("Admin", "a", "111111111111"),
+            ],
+        ),
+        (
+            "aws-web-identity",
+            Box::new(web),
+            false,
+            role("Deploy", "a", "111111111111"),
+            role("Deploy", "a", "111111111111"),
+            vec![],
+        ),
+    ];
+
+    let h = Harness::start().await;
+    let uid = nix::unistd::getuid().as_raw();
+    let peer = PeerInfo {
+        uid: Some(uid),
+        pid: None,
+        auth: CallerAuth::Unresolved,
+        executable: None,
+        login_uid: None,
+    };
+    let mut n = 0;
+    for (kind, source, exempt, recorded, same, others) in &cases {
+        // One fresh credential per case: create it with `recorded` on record, then try a replace.
+        // `None` for a Principal is a lookup that failed (Requirement 1.2): nothing staged. A
+        // gated replace is approved and re-run once, with the material naming `rerun_as`, and
+        // that second answer is returned too.
+        let mut run = |variant: u8,
+                       signed_in: Option<&Identity>,
+                       rerun_as: Option<&Identity>,
+                       record: bool| {
+            n += 1;
+            let name = format!("c{n}");
+            let target = platform::caller_root(uid).join("credentials").join(&name);
+            let staged = |variant| Staged {
+                boundary: None,
+                source: source(variant),
+                identity_type: Some(IdentityType::Human),
+                allowed_roles: None,
+            };
+            let stage = |id: Option<&Identity>| {
+                let staging = Staging::create(uid).expect("staging");
+                if let Some(id) = id {
+                    h.daemon
+                        .encryption
+                        .seal_to_file(
+                            &staging.path().join(IDENTITY_FILE),
+                            &serde_json::to_vec(id).expect("identity json"),
+                        )
+                        .expect("seal the staged identity record");
+                }
+                staging
+            };
+            let subject_kind = kind.to_string();
+            let (h, peer, recorded) = (&h, &peer, recorded.clone());
+            let signed_in = signed_in.cloned();
+            let rerun_as = rerun_as.cloned();
+            async move {
+                let subject = Subject {
+                    credential: &name,
+                    kind: &subject_kind,
+                };
+                let first = record.then_some(recorded);
+                commit_bootstrap(
+                    uid,
+                    peer,
+                    &subject,
+                    Gate {
+                        digest: [7; 32],
+                        admitted: None,
+                        signed_in: first.clone(),
+                        stored_entry: false,
+                    },
+                    stage(first.as_ref()),
+                    &staged(0),
+                    None,
+                    &h.daemon,
+                )
+                .await
+                .expect("a first bootstrap writes over nothing");
+                // A macro, not a closure: each call borrows a fresh staging and its own `Staged`.
+                macro_rules! replace {
+                    ($who:expr) => {
+                        commit_bootstrap(
+                            uid,
+                            peer,
+                            &subject,
+                            Gate {
+                                digest: [8; 32],
+                                admitted: None,
+                                signed_in: $who.clone(),
+                                stored_entry: true,
+                            },
+                            stage($who.as_ref()),
+                            &staged(variant),
+                            None,
+                            &h.daemon,
+                        )
+                        .await
+                    };
+                }
+                let result = replace!(signed_in);
+                let stored = credsd_core::providers::aws_login::stored_identity(
+                    &h.daemon.encryption,
+                    &target,
+                );
+                let remediation = result.as_ref().err().and_then(|e| e.remediation());
+                let rerun = match result.as_ref().err().and_then(|e| e.challenge()) {
+                    Some(challenge) => {
+                        h.approve_as_root(&challenge.id).await.expect("approve");
+                        let code = replace!(rerun_as).err().and_then(|e| e.domain_code());
+                        let after = credsd_core::providers::aws_login::stored_identity(
+                            &h.daemon.encryption,
+                            &target,
+                        );
+                        Some((code, after))
+                    }
+                    None => None,
+                };
+                (
+                    result.err().and_then(|e| e.domain_code()),
+                    stored,
+                    remediation,
+                    rerun,
+                )
+            }
+        };
+        let gated = Some(DomainCode::ApprovalRequired);
+
+        // The same Principal, unchanged settings: ungated for a source that records one, and the
+        // new record is installed; gated for one that does not.
+        let (code, stored, _, _) = run(0, Some(same), Some(same), true).await;
+        if !exempt {
+            assert_eq!(code, gated, "{kind}: every replace stays gated");
+            continue;
+        }
+        assert_eq!(
+            code, None,
+            "{kind}: the same Principal must replace ungated"
+        );
+        assert_eq!(
+            stored.as_ref(),
+            Some(same),
+            "{kind}: the new record is installed"
+        );
+
+        // Every other case is gated, leaves the record exactly as it was (Requirement 2.4), and
+        // replaces once approved.
+        let cases = others
+            .iter()
+            .map(|other| ("another Principal", 0, Some(other), true))
+            .chain([
+                ("no record", 0, Some(same), false),
+                ("a failed lookup", 0, None, true),
+                ("changed settings", 1, Some(same), true),
+                ("a setting left out", 2, Some(same), true),
+            ]);
+        for (case, variant, signed_in, record) in cases {
+            let (code, stored, remediation, rerun) =
+                run(variant, signed_in, signed_in, record).await;
+            assert_eq!(code, gated, "{kind}: {case} must be gated");
+            // Say why the replace needs approval: nothing was signed in to discard, and with no
+            // record there is no other Principal to name. Neither source is a sign-in.
+            let remediation = remediation.unwrap_or_default();
+            if variant == 0 {
+                assert!(
+                    !remediation.contains("sign"),
+                    "{kind}: {case}: {remediation}"
+                );
+            }
+            if signed_in.is_none() {
+                assert!(
+                    remediation.contains("could not be confirmed"),
+                    "{kind}: {remediation}"
+                );
+            }
+            if !record && signed_in.is_some() {
+                assert!(
+                    remediation.contains("no identity on record"),
+                    "{kind}: {case}: {remediation}"
+                );
+            }
+            assert_eq!(
+                stored.as_ref(),
+                record.then_some(recorded),
+                "{kind}: {case} must leave the record untouched"
+            );
+            // The approved re-run records the new material's Principal, or none: no record of
+            // the old Principal survives to vouch for material STS did not name (Requirement 2.6).
+            assert_eq!(
+                rerun,
+                Some((None, signed_in.cloned())),
+                "{kind}: {case} replaces once approved and records only the new Principal"
+            );
+        }
+
+        // An approval for material nobody could name does not carry over to material STS then
+        // names as someone else: the re-run is challenged afresh, naming who it is, and the record
+        // stays as it was. Material named as the Principal on record replaces ungated.
+        for other in others {
+            let (_, _, _, rerun) = run(0, None, Some(other), true).await;
+            assert_eq!(
+                rerun,
+                Some((gated, Some(recorded.clone()))),
+                "{kind}: an approval for an unnamed key must not let {other:?} replace"
+            );
+        }
+        let (_, _, _, rerun) = run(0, None, Some(same), true).await;
+        assert_eq!(
+            rerun,
+            Some((None, Some(same.clone()))),
+            "{kind}: the Principal on record replaces after an unnamed attempt"
+        );
+    }
+}
+
+/// Rotating an `aws-iam-user` key over the socket (`aws-identity-replace`): a new key for the IAM
+/// user on record replaces without approval, whether the credential was bootstrapped or imported;
+/// a key for another user is gated and leaves the stored key in place. STS names each key's user
+/// from the access key id the request is signed with.
+#[tokio::test]
+async fn an_iam_user_key_rotates_without_approval_only_for_the_user_on_record() {
+    let mut sts = mockito::Server::new_async().await;
+    for (key, user) in [
+        ("AKIAONE", "ci"),
+        ("AKIATWO", "ci"),
+        ("AKIAOTHER", "intruder"),
+    ] {
+        sts.mock("POST", "/")
+            .match_header(
+                "authorization",
+                mockito::Matcher::Regex(format!("Credential={key}/")),
+            )
+            .match_body(mockito::Matcher::Regex("Action=GetCallerIdentity".into()))
+            .with_header("content-type", "text/xml")
+            .with_body(format!(
+                r#"<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:iam::111111111111:user/{user}</Arn><UserId>U</UserId><Account>111111111111</Account></GetCallerIdentityResult><ResponseMetadata><RequestId>r</RequestId></ResponseMetadata></GetCallerIdentityResponse>"#
+            ))
+            .create_async()
+            .await;
+    }
+    let h = Harness::start_with_sts(Some(sts.url())).await;
+    let root = platform::caller_root(nix::unistd::getuid().as_raw());
+    let sealed = |credential: &str| std::fs::read(sealed_key_path(&root, credential)).unwrap();
+
+    h.try_bootstrap_iam_user("boot", "AKIAONE")
+        .await
+        .expect("a first bootstrap needs no approval");
+    let imported = h
+        .import(vec![import_profile_keyed("imp", "AKIAONE")], false)
+        .await;
+    assert_eq!(imported.outcomes[0].status, ImportStatus::Imported);
+
+    for credential in ["boot", "imp"] {
+        h.try_bootstrap_iam_user(credential, "AKIATWO")
+            .await
+            .unwrap_or_else(|e| {
+                panic!("{credential}: the same user's new key must need no approval: {e}")
+            });
+        let before = sealed(credential);
+        let err = h
+            .try_bootstrap_iam_user(credential, "AKIAOTHER")
+            .await
+            .expect_err("another user's key must be gated");
+        assert!(
+            matches!(err, credsd_core::error::DaemonError::ApprovalRequired(_)),
+            "{credential}: {err:?}"
+        );
+        assert_eq!(
+            sealed(credential),
+            before,
+            "{credential}: a gated replace keeps the key"
+        );
+    }
+
+    // A record a removed credential left behind names nobody for a key STS could not name: its
+    // user's next key is still a gated replace (Requirement 2.4). STS knows no `AKIAUNNAMED`.
+    let left = sealed_dir("left");
+    std::fs::create_dir_all(&left).unwrap();
+    let ci =
+        credsd_core::providers::aws_login::parse_caller_arn("arn:aws:iam::111111111111:user/ci")
+            .unwrap();
+    credsd_core::providers::aws_login::seal_identity(&h.daemon.encryption, &left, &ci).unwrap();
+    let params = ImportParams {
+        profile: import_profile_keyed("left", "AKIAUNNAMED"),
+        dry_run: false,
+    };
+    let gated: credsd_core::error::Result<ImportOutcome> =
+        h.call(METHOD_CREDENTIAL_IMPORT, &params, "import").await;
+    let Err(credsd_core::error::DaemonError::ApprovalRequired(challenge)) = gated else {
+        panic!("an import over data left behind is gated: {gated:?}");
+    };
+    h.approve_as_root(&challenge.id).await.expect("approve");
+    let _: ImportOutcome = h
+        .call(METHOD_CREDENTIAL_IMPORT, &params, "import")
+        .await
+        .expect("the approved re-send imports");
+    let err = h
+        .try_bootstrap_iam_user("left", "AKIATWO")
+        .await
+        .expect_err("a record left behind must not exempt a replace");
+    let credsd_core::error::DaemonError::ApprovalRequired(challenge) = err else {
+        panic!("a gated replace: {err:?}");
+    };
+    // The approval for a replace with nothing on record to compare is spent by the re-run.
+    h.approve_as_root(&challenge.id).await.expect("approve");
+    h.try_bootstrap_iam_user("left", "AKIATWO")
+        .await
+        .expect("the approved re-run replaces");
+    h.try_bootstrap_iam_user("left", "AKIAONE")
+        .await
+        .expect("and records its user, so the next key for it needs no approval");
+}
+
 /// A bootstrap whose name was free when it started, and taken by the time its flow finished,
 /// must not commit over what appeared. This is the window an interactive provider opens while it
 /// waits on a person: the entry check saw nothing to overwrite, so only the commit's re-check,
@@ -3013,6 +3497,8 @@ async fn a_repeat_sso_bootstrap_is_gated_only_when_a_stored_setting_changes() {
             account_id: "222222222222".to_owned(),
             role_name: "ReadOnly".to_owned(),
         }],
+        remote: false,
+        callback_port: None,
     };
 
     commit_sso(uid, &peer, "sso", stored(), &h.daemon)
@@ -3023,6 +3509,7 @@ async fn a_repeat_sso_bootstrap_is_gated_only_when_a_stored_setting_changes() {
         .expect("the same settings replace only the sign-in, so no approval is needed");
 
     // Every stored setting is inside the gate, including a pair the allowed list already names.
+    // The allowed list is gated where it grows, so the case that drives it adds a pair.
     for (setting, config) in [
         (
             "start_url",
@@ -3055,7 +3542,16 @@ async fn a_repeat_sso_bootstrap_is_gated_only_when_a_stored_setting_changes() {
         (
             "allowed_roles",
             SsoConfig {
-                allowed_roles: Vec::new(),
+                allowed_roles: vec![
+                    RolePair {
+                        account_id: "222222222222".to_owned(),
+                        role_name: "ReadOnly".to_owned(),
+                    },
+                    RolePair {
+                        account_id: "333333333333".to_owned(),
+                        role_name: "Admin".to_owned(),
+                    },
+                ],
                 ..stored()
             },
         ),
@@ -3121,6 +3617,8 @@ async fn a_repeat_sso_bootstrap_keeps_an_allowed_list_that_grew_while_it_signed_
         role_name: "Developer".to_owned(),
         identity_type: IdentityType::Automation,
         allowed_roles,
+        remote: false,
+        callback_port: None,
     };
     let a = || vec![pair("444455556666", "ReadOnly")];
     let grown = || {
@@ -3198,6 +3696,8 @@ async fn a_repeat_sso_bootstrap_whose_credential_was_removed_mid_flow_is_refused
             account_id: "444455556666".to_owned(),
             role_name: "ReadOnly".to_owned(),
         }],
+        remote: false,
+        callback_port: None,
     };
 
     commit_sso(uid, &peer, "sso", stored(), &h.daemon)
@@ -3262,6 +3762,8 @@ async fn the_entry_check_exempts_a_re_authentication_and_gates_a_replace() {
                 account_id: "222222222222".to_owned(),
                 role_name: "ReadOnly".to_owned(),
             }],
+            remote: false,
+            callback_port: None,
         },
         &h.daemon,
     )
@@ -3276,6 +3778,8 @@ async fn the_entry_check_exempts_a_re_authentication_and_gates_a_replace() {
             role_name: role_name.map(str::to_owned),
             identity_type: None,
             allowed_roles: None,
+            remote: false,
+            callback_port: None,
         });
         let files = TomlFiles::read(uid).expect("read the toml files");
         let sources = Sources::read(&files, "sso", &provider).expect("a tier that parses");
@@ -3346,6 +3850,8 @@ async fn an_sso_replace_is_named_by_its_source_type_beside_its_clauses() {
                 account_id: "222222222222".to_owned(),
                 role_name: "ReadOnly".to_owned(),
             }],
+            remote: false,
+            callback_port: None,
         },
         &h.daemon,
     )
@@ -3365,6 +3871,8 @@ async fn an_sso_replace_is_named_by_its_source_type_beside_its_clauses() {
             role_name: Some("Admin".to_owned()),
             identity_type: None,
             allowed_roles: None,
+            remote: false,
+            callback_port: None,
         }),
     };
     let description = challenge_of(h.call(METHOD_CREDENTIAL_BOOTSTRAP, &params, "sso").await)
@@ -3405,6 +3913,8 @@ async fn an_sso_account_without_a_role_never_reaches_a_device_flow() {
             role_name: None,
             identity_type: None,
             allowed_roles: None,
+            remote: false,
+            callback_port: None,
         }),
     };
     let refusal = h
@@ -3444,6 +3954,8 @@ async fn a_repeat_sso_bootstrap_over_an_unreadable_entry_is_refused() {
         role_name: "Developer".to_owned(),
         identity_type: IdentityType::Human,
         allowed_roles: Vec::new(),
+        remote: false,
+        callback_port: None,
     };
     let peer = test_peer(uid);
 
@@ -4031,6 +4543,105 @@ async fn every_write_path_refuses_while_its_records_are_in_drift() {
     }
 }
 
+/// `credential-retrieval-api` Requirement 10 AC 10 and Requirement 17 AC 14: every method the
+/// dispatcher classifies as serving from a caller's load-bearing records refuses while those
+/// records are in drift, and refuses again while the records directory's custody is broken. The
+/// list comes from `Method::all`, so a serving method added later is driven here too — and
+/// `serves_from_records` will not compile until the new method is classified.
+///
+/// Both halves are needed. The renewal a listing runs re-verifies drift inside its own lock, so
+/// dropping the shared check would still refuse a drifted caller, as the wrong code and with no
+/// remedy named. Custody has no such second line anywhere, so only this half pins it.
+///
+/// The drift case evicts, because a deleted snapshot leaves both files' mtimes untouched and the
+/// caller's cached state would otherwise answer. The custody case must not: a breach has to stop
+/// a serve the daemon has already cached, without either load-bearing file changing.
+#[tokio::test]
+async fn every_serve_path_refuses_while_its_records_are_unverified() {
+    use crate::server::dispatch::{exposed, Carrier, Method};
+    use std::os::unix::fs::PermissionsExt;
+    let serves: Vec<Method> = Method::all()
+        .into_iter()
+        .filter(|m| m.serves_from_records() && exposed(*m, Carrier::Uds))
+        .collect();
+    assert!(serves.len() >= 4, "{serves:?}");
+
+    // A credential whose source has no accounts and no roles still reaches the shared check: it
+    // runs before the lookup and before the source is read, so one seeded credential drives
+    // every method here.
+    async fn serve(h: &Harness, method: Method) -> credsd_core::error::Result<serde_json::Value> {
+        match method {
+            Method::Get => h.get("tier").await.map(|_| Default::default()),
+            Method::CredentialAccounts => {
+                h.call(
+                    credsd_core::rpc::METHOD_CREDENTIAL_ACCOUNTS,
+                    &credsd_core::rpc::AccountsParams {
+                        credential: "tier".to_owned(),
+                        request_id: None,
+                    },
+                    "tier",
+                )
+                .await
+            }
+            Method::CredentialRoles => {
+                h.call(
+                    credsd_core::rpc::METHOD_CREDENTIAL_ROLES,
+                    &credsd_core::rpc::RolesParams {
+                        credential: "tier".to_owned(),
+                        account_id: "111111111111".to_owned(),
+                        request_id: None,
+                    },
+                    "tier",
+                )
+                .await
+            }
+            Method::BoundaryGet => {
+                h.call(
+                    credsd_core::rpc::METHOD_BOUNDARY_GET,
+                    &credsd_core::rpc::BoundaryParams {
+                        credential: "tier".to_owned(),
+                    },
+                    "tier",
+                )
+                .await
+            }
+            other => panic!("{other:?} is classified as serving but not driven here"),
+        }
+    }
+
+    for method in serves {
+        let h = Harness::start().await;
+        h.bootstrap_static_secret("tier", "sk-value", None).await;
+        h.seed_config(SEED_CONFIG).await;
+        let uid = nix::unistd::getuid().as_raw();
+        let root = platform::caller_root(uid);
+        for snapshot in ["config_snapshot.enc", "credentials_snapshot.enc"] {
+            std::fs::remove_file(root.join(snapshot)).expect("remove snapshot");
+        }
+        h.daemon.evict_caller(uid);
+        let err = serve(&h, method)
+            .await
+            .expect_err("a drifted caller is served nothing");
+        assert!(
+            err.to_string().contains("config drifted"),
+            "{method:?} refused for something other than drift: {err}"
+        );
+        drop(h);
+
+        let h = Harness::start().await;
+        h.bootstrap_static_secret("tier", "sk-value", None).await;
+        let dir = platform::data_dir().join("integrity");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).expect("chmod");
+        let refused = serve(&h, method).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let err = refused.expect_err("a broken custody serves nothing");
+        assert!(
+            err.to_string().contains("integrity custody broken"),
+            "{method:?} refused for something other than custody: {err}"
+        );
+    }
+}
+
 /// Requirements 2.4 and 2.11: a damaged snapshot under a record that opens is drift, not a lost
 /// key, so it is refused as drift and revalidation reseals it.
 #[tokio::test]
@@ -4527,4 +5138,409 @@ async fn a_re_bootstrap_that_replaces_the_boundary_shows_the_change() {
         "{}",
         challenge.description
     );
+}
+
+/// `aws-identity-replace` Requirements 1.2 and 2.4 through the socket for `aws-roles-anywhere`:
+/// bootstrap mints a session at the profile's own endpoint to name the certificate's Principal.
+/// The endpoint here takes the connection but speaks no TLS, so no Principal is named: the first
+/// bootstrap still stores the certificate, with its tier, and the same bootstrap again is a
+/// replace gated at commit for a lookup that failed, not one refused up front as another source.
+/// A session that succeeds needs a CreateSession endpoint with a certificate the client trusts,
+/// which only a real one has; that path is left to integration tests.
+#[tokio::test]
+async fn a_roles_anywhere_bootstrap_asks_its_endpoint_and_a_failed_lookup_gates_the_replace() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = endpoint.local_addr().unwrap().port();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((conn, _)) = endpoint.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(conn);
+        }
+    });
+
+    // The vendored crate's P-256 fixture. A PEM block's body is the base64 DER the CLI sends.
+    let der = |pem: &str| pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    let certs = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/rolesanywhere/tst/certs/"
+    );
+    let read = |file: &str| std::fs::read_to_string(format!("{certs}{file}")).expect(file);
+    let params = ProfileBootstrapParams {
+        boundary_policy: None,
+        tags: None,
+        credential: Some("ra".to_owned()),
+        name_prefix: None,
+        request_id: None,
+        provider: ProviderParams::AwsRolesAnywhere(credsd_core::rpc::ProviderParamsRa {
+            trust_anchor_arn: "arn:aws:rolesanywhere:us-east-1:111111111111:trust-anchor/ta"
+                .to_owned(),
+            profile_arn: "arn:aws:rolesanywhere:us-east-1:111111111111:profile/p".to_owned(),
+            role_arn: "arn:aws:iam::111111111111:role/Deploy".to_owned(),
+            cert_der: der(&read("ec-p256-cert.pem")),
+            key_der: der(&read("ec-p256-key.pem")),
+            key_tag: "EC PRIVATE KEY".to_owned(),
+            chain_der: Vec::new(),
+            region: None,
+            duration_seconds: None,
+            role_session_name: None,
+            endpoint_url: Some(format!("https://127.0.0.1:{port}")),
+            identity_type: Some("agent".to_owned()),
+        }),
+    };
+    let h = Harness::start().await;
+    let _: OkResult = h
+        .call(METHOD_CREDENTIAL_BOOTSTRAP, &params, "ra")
+        .await
+        .expect("a lookup that fails does not stop a first bootstrap");
+    assert!(
+        asked.load(Ordering::SeqCst) > 0,
+        "bootstrap asks the profile's endpoint for a session"
+    );
+    assert!(
+        matches!(
+            h.stored("ra"),
+            credsd_core::config::credentials::CredentialSource::AwsRolesAnywhere(c)
+                if c.identity_type == credsd_core::config::IdentityType::Agent
+                    && c.role_arn == "arn:aws:iam::111111111111:role/Deploy"
+        ),
+        "the certificate is stored with its tier: {:?} {:?}",
+        h.stored("ra").source_type(),
+        h.stored("ra").identity_type()
+    );
+
+    let again: credsd_core::error::Result<OkResult> =
+        h.call(METHOD_CREDENTIAL_BOOTSTRAP, &params, "ra").await;
+    assert!(
+        matches!(
+            again,
+            Err(credsd_core::error::DaemonError::ApprovalRequired(_))
+        ),
+        "with no Principal named, a replace is gated: {again:?}"
+    );
+    // Gated at commit, after the provider ran again, as the same source would be; a replace
+    // refused up front as another source (another tier, say) never reaches the endpoint.
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        2,
+        "the replace asks the endpoint before it is gated"
+    );
+}
+
+/// `aws-identity-replace` Requirement 1.1 and Decision 3: import names a key's Principal only when
+/// it stores the key. A profile it skips, such as one already imported, never reaches STS, so
+/// importing the same profiles again stays as quick offline as it was.
+#[tokio::test]
+async fn an_import_that_skips_a_profile_does_not_ask_sts() {
+    let mut sts = mockito::Server::new_async().await;
+    let asked = sts
+        .mock("POST", "/")
+        .with_header("content-type", "text/xml")
+        .with_body(r#"<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:iam::111111111111:user/ci</Arn><UserId>U</UserId><Account>111111111111</Account></GetCallerIdentityResult><ResponseMetadata><RequestId>r</RequestId></ResponseMetadata></GetCallerIdentityResponse>"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let h = Harness::start_with_sts(Some(sts.url())).await;
+    let first = h
+        .import(vec![import_profile_keyed("imp", "AKIAONE")], false)
+        .await;
+    assert_eq!(first.outcomes[0].status, ImportStatus::Imported);
+    let again = h
+        .import(vec![import_profile_keyed("imp", "AKIAONE")], false)
+        .await;
+    assert_eq!(again.outcomes[0].status, ImportStatus::Skipped);
+    asked.assert_async().await;
+}
+
+/// An access key id rides in the Authorization header of every request it signs, and the SDK
+/// signer panics on one a header cannot carry. Bootstrap refuses such a key before anything signs
+/// with it: not the boundary trial, not the Principal lookup, and not a later renewal. Every
+/// ASCII byte that is not graphic, a non-ASCII one, and an empty id.
+#[tokio::test]
+async fn a_bootstrap_refuses_a_key_id_no_header_can_carry() {
+    let h = Harness::start().await;
+    let unsafe_bytes = (0u8..=0x7f)
+        .filter(|b| !b.is_ascii_graphic())
+        .map(char::from);
+    let ids = unsafe_bytes
+        .chain(['é'])
+        .map(|b| format!("AKIA{b}X"))
+        .chain([String::new()]);
+    for akid in ids {
+        let params = ProfileBootstrapParams {
+            boundary_policy: Some(credsd_core::rpc::Scope(BOUNDARY_A.to_owned())),
+            tags: None,
+            credential: Some("bad".to_owned()),
+            name_prefix: None,
+            request_id: None,
+            provider: ProviderParams::AwsIamUser(ProviderParamsIamUser {
+                access_key_id: akid.clone(),
+                secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned(),
+                region: "us-west-2".to_owned(),
+                duration_seconds: None,
+                mfa_serial: None,
+                identity_type: None,
+            }),
+        };
+        let refused = h
+            .call::<_, serde_json::Value>(METHOD_CREDENTIAL_BOOTSTRAP, &params, "bad")
+            .await
+            .expect_err("a key id no header can carry is refused");
+        assert!(
+            refused.to_string().contains("access_key_id"),
+            "{akid:?}: {refused}"
+        );
+    }
+}
+
+/// A stored key id no header can carry (written by an older build, or hand-edited) is a stored
+/// setting the daemon refuses to act on, and only a re-bootstrap clears it. So `credential/get`
+/// and an MFA `credential/login` both fail as `CONFIG_INVALID`, never as a transient
+/// `PROVIDER_UNAVAILABLE` a client would retry, and never as `INTERNAL`. Every ASCII byte that is
+/// not graphic, a non-ASCII one, and an empty id.
+#[tokio::test]
+async fn a_stored_key_id_no_header_can_carry_is_invalid_config() {
+    let h = Harness::start().await;
+    h.bootstrap_iam_user_with_mfa("mfa").await;
+    h.try_bootstrap_iam_user("keys", "AKIAIOSFODNN7EXAMPLE")
+        .await
+        .expect("bootstrap");
+    let uid = nix::unistd::getuid().as_raw();
+    let data_dir = |credential: &str| {
+        platform::caller_root(uid)
+            .join("credentials")
+            .join(credential)
+    };
+    let peer = crate::server::routes::PeerInfo {
+        uid: Some(uid),
+        pid: Some(std::process::id() as i32),
+        auth: crate::server::routes::CallerAuth::Authorized {
+            uid,
+            root: platform::caller_root(uid),
+        },
+        executable: None,
+        login_uid: None,
+    };
+    let request = credsd_core::rpc::Request::with_params(
+        credsd_core::rpc::Id::Number(1.into()),
+        METHOD_CREDENTIAL_LOGIN,
+        &ProfileLoginParams {
+            credential: "mfa".to_owned(),
+            request_id: None,
+        },
+    )
+    .expect("login params serialize to an object");
+
+    let ids = (0u8..=0x7f)
+        .filter(|b| !b.is_ascii_graphic())
+        .map(char::from)
+        .chain(['é'])
+        .map(|b| format!("AKIA{b}X"))
+        .chain([String::new()]);
+    for akid in ids {
+        for credential in ["keys", "mfa"] {
+            credsd_core::providers::iam_user::persist_key_pair(
+                &h.daemon.encryption,
+                &data_dir(credential),
+                &akid,
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            )
+            .expect("hand-edit the stored key pair");
+        }
+
+        let got = h
+            .get("keys")
+            .await
+            .expect_err("an unsignable key serves nothing");
+
+        // The login asks for the MFA code first; answer it so the login reaches the key.
+        let (notif_tx, mut notif_rx) = tokio::sync::mpsc::channel(8);
+        let slot: crate::server::bootstrap::RespondSlot = Arc::new(std::sync::Mutex::new(None));
+        let answer = Arc::clone(&slot);
+        let answerer = tokio::spawn(async move {
+            notif_rx.recv().await.expect("the MFA prompt");
+            let tx = answer
+                .lock()
+                .expect("slot")
+                .take()
+                .expect("a waiting login");
+            let _ = tx.send("123456".to_owned());
+        });
+        let login = crate::server::bootstrap::handle_profile_login(
+            &request, &peer, &h.daemon, notif_tx, slot,
+        )
+        .await
+        .expect_err("an unsignable key logs nothing in");
+        answerer.await.expect("answerer");
+        let login = credsd_core::rpc::uds::error_to_daemon(None, login);
+
+        for err in [got.to_string(), login.to_string()] {
+            assert!(err.contains("config invalid"), "{akid:?}: {err}");
+            assert!(!err.contains("unavailable"), "reads as transient: {err}");
+            assert!(err.contains("access_key_id"), "{akid:?}: {err}");
+            assert!(
+                akid.is_empty() || !err.contains(&akid),
+                "{akid:?} leaked: {err}"
+            );
+        }
+    }
+}
+
+/// An approval spent at commit is audited like the entry gate's (`presence-gated-operations`:
+/// every gate evaluation emits one audit record). A same-source replace skips the entry gate, so
+/// when STS cannot name the new key its approval is spent by the commit, and that spend must name
+/// the pending operation it consumed.
+///
+/// Runs in a child process holding only this test: tracing caches each callsite's interest
+/// process-wide, so another thread reaching the callsite with no subscriber can silence it here.
+#[test]
+fn an_approval_spent_at_commit_is_audited() {
+    use crate::server::bootstrap::{commit_bootstrap, Gate, Staged, Staging, Subject};
+    use crate::server::routes::{CallerAuth, PeerInfo};
+    use credsd_core::config::credentials::CredentialSource;
+    use credsd_core::config::{IamUserConfig, IdentityType};
+    use credsd_core::providers::aws_login::{parse_caller_arn, IDENTITY_FILE};
+    use serde_json::Value;
+
+    const CHILD: &str = "CREDSD_TEST_COMMIT_SPEND_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "server::e2e::an_approval_spent_at_commit_is_audited",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    #[derive(Clone, Default)]
+    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| std::io::Error::other("log buffer poisoned"))?
+                .extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let writer = buf.clone();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let approved = runtime.block_on(async {
+        let h = Harness::start().await;
+        let uid = nix::unistd::getuid().as_raw();
+        let peer = PeerInfo {
+            uid: Some(uid),
+            pid: None,
+            auth: CallerAuth::Unresolved,
+            executable: None,
+            login_uid: None,
+        };
+        let subject = Subject {
+            credential: "ci",
+            kind: "aws-iam-user",
+        };
+        let staged = Staged {
+            boundary: None,
+            source: CredentialSource::AwsIamUser(IamUserConfig {
+                region: "us-east-1".to_owned(),
+                duration_seconds: None,
+                mfa_serial: None,
+                identity_type: IdentityType::Human,
+            }),
+            identity_type: Some(IdentityType::Human),
+            allowed_roles: None,
+        };
+        let recorded = parse_caller_arn("arn:aws:iam::111111111111:user/ci").expect("arn");
+        let first = Staging::create(uid).expect("staging");
+        h.daemon
+            .encryption
+            .seal_to_file(
+                &first.path().join(IDENTITY_FILE),
+                &serde_json::to_vec(&recorded).expect("identity json"),
+            )
+            .expect("seal the identity record");
+        let gate = |signed_in, stored_entry| Gate {
+            digest: [7; 32],
+            admitted: None,
+            signed_in,
+            stored_entry,
+        };
+        commit_bootstrap(
+            uid,
+            &peer,
+            &subject,
+            gate(Some(recorded), false),
+            first,
+            &staged,
+            None,
+            &h.daemon,
+        )
+        .await
+        .expect("a first bootstrap writes over nothing");
+        // The same source, but STS named nobody: gated at commit, approved, then re-run.
+        let replace = || async {
+            commit_bootstrap(
+                uid,
+                &peer,
+                &subject,
+                gate(None, true),
+                Staging::create(uid).expect("staging"),
+                &staged,
+                None,
+                &h.daemon,
+            )
+            .await
+        };
+        let challenge = replace()
+            .await
+            .expect_err("an unnamed key is gated")
+            .challenge()
+            .expect("a challenge")
+            .clone();
+        h.approve_as_root(&challenge.id).await.expect("approve");
+        replace().await.expect("the approved re-run replaces");
+        challenge.id
+    });
+    drop(guard);
+
+    let bytes = buf.0.lock().expect("log buffer").clone();
+    let spent: Vec<_> = String::from_utf8(bytes)
+        .expect("utf-8 log")
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|v| v["fields"].as_object().cloned())
+        .filter(|f| f.get("event").and_then(Value::as_str) == Some("presence.spent"))
+        .collect();
+    let [record] = spent.as_slice() else {
+        panic!("expected one presence.spent record, got {spent:?}");
+    };
+    assert_eq!(record["pending_operation"], Value::from(approved));
+    assert_eq!(record["credential"], Value::from("ci"));
 }

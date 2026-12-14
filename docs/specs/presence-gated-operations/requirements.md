@@ -163,10 +163,11 @@ relax which operations need presence.
      |---|---|---|
      | `config/set` | credential or security | always |
      | `config/unset` | credential or security | the key is set, and the key is not one Requirement 1.8 refuses to unset |
-     | `credential/bootstrap` | credential or security | the credential exists, except a sign-in that re-authenticates it: an `aws-login` sign-in under the same provider source that signs in as the Principal already recorded for it (`aws-login-identity` Requirement 2.3), or an `aws-idc-sso` sign-in that changes none of the credential's stored settings (`credential-retrieval-api` Requirement 17 AC 11); tags are metadata, not stored settings, for this row |
+     | `credential/bootstrap` | credential or security | the credential exists, except a sign-in that re-authenticates it: an `aws-login` sign-in under the same provider source that signs in as the Principal already recorded for it (`aws-login-identity` Requirement 2.3), a replace of an `aws-iam-user` or `aws-roles-anywhere` credential under the same provider source by the Principal already recorded for it (`aws-identity-replace` Requirement 2.2), or an `aws-idc-sso` sign-in that changes none of the credential's stored settings (`credential-retrieval-api` Requirement 17 AC 11); tags are metadata, not stored settings, for this row |
      | `credential/import` | credential or security | any profile's credential exists, or would replace sealed material a removed credential left behind |
      | `credential/remove` | credential or security | always |
      | `credential/logout` | sign-in output | never |
+     | `credential/accounts`, `credential/roles` | sign-in output | never: the only write either makes is the reseal of the renewal they run, which is the same renewal behind `credential/get` (`credential-retrieval-api` Requirement 17 AC 14) |
      | `credential/tag` | metadata | never |
      | `boundary/set` | credential or security | the credential has a boundary policy whose normal form differs from the one being set (`scoped-credentials` Requirement 3.2) |
      | `boundary/unset` | credential or security | the credential has a boundary policy |

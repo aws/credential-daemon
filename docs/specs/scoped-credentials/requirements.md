@@ -157,7 +157,7 @@ authority.
 2.8. On a bootstrap over an existing credential, `boundary_policy` SHALL be one of the stored
      settings compared, by normal form, to decide whether the bootstrap is a re-authentication or
      a gated replace (`credential-retrieval-api` Requirement 17 AC 11, `aws-login-identity`
-     Requirement 2.1). A bootstrap that omits `boundary_policy` SHALL keep the stored one. A
+     Requirement 2.1, `aws-identity-replace` Requirement 2.1). A bootstrap that omits `boundary_policy` SHALL keep the stored one. A
      bootstrap that names one where none is stored SHALL NOT, by that alone, be a replace: as
      with `boundary/set` (3.2), a first boundary can only narrow. A bootstrap that names a
      boundary different from the stored one SHALL be a gated replace, whose approval shows the

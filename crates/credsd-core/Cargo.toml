@@ -97,6 +97,8 @@ security-framework = { version = "3", features = ["OSX_10_15"] }
 windows = { version = "0.62", features = ["Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Foundation"] }
 
 [dev-dependencies]
+# `SdkBody`, for building an `HttpResponse` under test. No `aws-sdk-*` crate re-exports it.
+aws-smithy-types = "1.9"
 tempfile = "3"
 proptest = "1"
 wiremock = "0.6"

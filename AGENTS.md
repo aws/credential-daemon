@@ -108,6 +108,7 @@ A file's format says who writes it. Pick by writer, not by taste:
 | A key | a `SecureStorage` slot, never a file the daemon formats | master key |
 | The daemon alone, and must not be restorable | a `SecureStorage` slot under `data-protection-keychain`; otherwise a sealed `*.enc` outside every caller root, owned by the service account | enrolled-key registry, integrity record |
 | The client alone | JSON plaintext, `0600`, in `~/.credsd/` — never the daemon's data dir | `presence-key.json` |
+| Nobody here — an upstream project | whatever upstream writes, byte-identical to a commit-pinned upstream revision, never hand-edited, attributed in `NOTICE` | `login.html` |
 
 Do not give daemon-only state a TOML file: it reads as an invitation to hand-edit, and for
 state like the enrolled-key registry a hand-edit is the attack. Do not add a plaintext
@@ -118,6 +119,10 @@ rule and is the one existing exception.
 The client has no master key, so it cannot seal; what it persists must be safe unsealed, like a
 key wrapped by the Secure Enclave. Keep it in `~/.credsd/` even when a user-scoped daemon's data
 dir is also under `$HOME`: one writer per directory.
+
+A vendored file has no writer here, so every variation of it is derived at runtime — the bodies
+served from `login.html` are substitutions applied to the vendored bytes, not a second, edited
+copy — which keeps re-vendoring a plain overwrite.
 
 ## Project Structure
 

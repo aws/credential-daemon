@@ -174,6 +174,8 @@ role_name = "Developer"
 | `account_id` | yes | Account. |
 | `role_name` | yes | Role. |
 | `allowed_roles` | no | Other `{ account_id, role_name }` pairs a request may select. The account is 12 digits. Set by `--allow-role` on bootstrap. Default: only the stored pair. |
+| `remote` | no | `true` signs in with a device code instead of a redirect to this machine. Set by `--remote` on bootstrap. Default: `false`. |
+| `callback_port` | no | Fixed loopback port for the sign-in's redirect, 1024–65535. Set by `--callback-port` on bootstrap. Never set beside `remote = true`. Default: ephemeral. |
 
 Sealed: `sso_token.enc`.
 
@@ -185,7 +187,8 @@ Sealed: `sso_token.enc`.
 | `duration_seconds` | no | Session duration. |
 | `mfa_serial` | no | MFA device ARN. Set: sessions need an MFA code, so renewal needs `creds login`. |
 
-Sealed: `iam_user.enc` (key pair), `iam_session.enc` (session from `creds login`).
+Sealed: `iam_user.enc` (key pair), `iam_session.enc` (session from `creds login`), and
+`identity.enc` (the IAM user the key belongs to).
 
 ### aws-roles-anywhere
 
@@ -199,7 +202,8 @@ Sealed: `iam_user.enc` (key pair), `iam_session.enc` (session from `creds login`
 | `role_session_name` | no | Role session name. |
 | `endpoint_url` | no | `CreateSession` endpoint, for non-commercial partitions. |
 
-Sealed: `ra_key.enc` (private key). The certificate and chain are public and stored in
+Sealed: `ra_key.enc` (private key) and `identity.enc` (the account and role the certificate
+obtains). The certificate and chain are public and stored in
 `ra_public.json`.
 
 ### aws-web-identity

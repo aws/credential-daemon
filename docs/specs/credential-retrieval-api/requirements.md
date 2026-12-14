@@ -117,6 +117,12 @@ Three new seams replace it, all sharper than the one they retire:
   (amended 2026-11-23): on the credential, as `scoped-credentials` specifies.
 - **Not multi-credential profiles.** M:N profile→credential is out of scope. The API MUST
   NOT foreclose it (Requirement 1 AC 5), which is a constraint, not an adoption.
+- **Not paginated sign-in listings.** `credential/accounts` and `credential/roles` name every
+  entry in one response (Requirement 17 AC 13), and a result too large to frame is refused rather
+  than split (AC 14). Paging is additive whenever an instance outgrows that: an optional cursor
+  param and an optional next-cursor field, both of which Requirement 11 AC 2 admits without a
+  version increment, and a client that sends no cursor keeps the whole-listing answer. Deferring
+  it therefore forecloses nothing.
 
 ## Glossary
 
@@ -512,6 +518,18 @@ without parsing prose.
    credential-addressed method is under this rule by default. A request's `claim` and the
    credential's `identity_type` restrict what a method returns, not access, so they are not part
    of this check (Requirement 15 AC 19).
+9. A failure the daemon gets back from an AWS SDK call MUST say whether sending the same request
+   again can change the answer. A refusal of what was presented — an Identity Center instance that
+   does not serve the start URL, a key pair AWS does not recognize, an MFA code it rejects — MUST
+   carry `PROVIDER_REFUSED`, and MUST NOT carry `PROVIDER_UNAVAILABLE` or `INTERNAL`. A throttled,
+   unavailable, or timed-out call MUST carry `PROVIDER_UNAVAILABLE`. A failure the daemon cannot
+   place in either class MUST carry `PROVIDER_UNAVAILABLE`: a daemon with no evidence that the
+   input is wrong MUST NOT tell the user to change it. Every such failure's message MUST carry the
+   upstream's own reason where the upstream gave one, so a client that recognizes neither code
+   still shows the user what to fix. A refusal whose only remedy is an interactive login — a
+   revoked or invalidated Identity Center access token, a spent refresh token — MUST carry
+   `REAUTH_REQUIRED` rather than `PROVIDER_REFUSED`: both are permanent for the request as sent,
+   and only the first names what the user does about it.
 
 ### Implementation status, 2026-08-21 — AC 2 partially met
 
@@ -525,6 +543,10 @@ credential does not allow) and `ROLE_SELECTION_UNSUPPORTED` (a pair on a source 
 
 Requirement 10 AC 13 adds one more domain refusal: `LOGOUT_UNSUPPORTED_SOURCE` (a
 `credential/logout` of a source that does not sign in).
+
+AC 9 adds `PROVIDER_REFUSED`, which splits AC 2's "transient upstream failure" in two:
+`PROVIDER_UNAVAILABLE` keeps the retryable half, and a provider's refusal of what was presented
+gets a code that does not read as an outage.
 
 credential-tags Requirement 1.5 adds `CONFIG_INVALID`: the caller's `config.toml` or
 `credentials.toml` parses but does not validate, for example a tag key that breaks the rules.
@@ -572,8 +594,13 @@ open. Recorded so Part I's implementation cannot drift from it.
    surfaces: one JSON object per line, newline-terminated (`credsd-core`'s `rpc::codec`;
    `plugin-framework` design). A second framing (`Content-Length` headers) MUST NOT be
    introduced.
-5. THERE MUST be no bearer token on the UDS surface. Peer credentials are the authentication:
-   there is no listener a non-owning user can reach (`src/server/mod.rs:33-37`).
+5. THERE MUST be no bearer token on the UDS surface. Peer credentials are the authentication,
+   and reaching the socket grants nothing. The system socket is world-connectable (systemd
+   `SocketMode=0666`, launchd `SockPathMode` 438), so any local uid can connect; the daemon
+   serves a caller only when its kernel-reported peer uid resolves to a provisioned caller root
+   whose `owner` file names that uid's user (`server/uds.rs` `resolve_caller`). Any other socket
+   path is created `0600` in a `0700` directory. (Amended 2026-12-03: the prior text said no
+   non-owning user could reach the listener, which the system socket has never been.)
 6. Caller PID MUST be acquired from kernel peer credentials, per `caller-verification-policy`
    Req 1.2. THE system MUST NOT reintroduce TCP port-to-PID resolution (Req 1.5). Note that
    `verify_peer_uid` samples the peer once per *connection* (`src/server/uds.rs:60-75`), whose
@@ -638,7 +665,11 @@ retires four questions the HTTP draft carried:
 11. Every Credential-addressed miss MUST fail as `CREDENTIAL_NOT_FOUND` (Requirement 8 AC 7), and
     every environment-addressed miss MUST fail as `ENVIRONMENT_NOT_FOUND`.
 12. A `REAUTH_REQUIRED` failure on a Credential-addressed request MUST name the credential, and its
-    remediation MUST be `credential/login` for that credential.
+    remediation MUST be `credential/login` for that credential — or a `credential/bootstrap` of it
+    WHEN the credential has no stored entry for a login to resolve from, as a failed first sign-in
+    leaves it (`aws-idc-sso-sign-in` 4.4). A login the daemon would answer as
+    `CREDENTIAL_NOT_FOUND` is no remedy, and which of the two a failure names is decidable from
+    whether the entry exists.
 13. Aggregate retrieval is `environment/credentials { environment }`. It MUST be defined as one
     environment-addressed `credential/get` per entry of the environment's `credentials` list, in
     list order, all-or-none (Requirement 3).
@@ -862,11 +893,24 @@ exactly what it does not, so the two land on opposite sides of one line.
    | Method | UDS (`serve`) | Rationale |
    |---|---|---|
    | Atomic_Retrieval (`credential/get`) | yes | returns Material; never handed to a model |
-   | Aggregate_Retrieval (profile) | yes | returns Material; never handed to a model |
+   | Aggregate_Retrieval (`environment/credentials`) | no | method-not-found on every carrier (Applicability; `credential-only-addressing`) |
    | Enumeration (`credential/list`) | yes | no Material; capped by AC 4 so model-facing tooling may expose it |
-   | Manifest (`environment/describe`) | yes | no Material, but carries projection inputs a model has no use for; AC 4's limit is what makes enumeration a separate method |
+   | Manifest (`environment/describe`) | no | method-not-found on every carrier (Applicability; `credential-only-addressing`) |
+   | Account listing (`credential/accounts`) | yes | no Material; how the owner of a sign-in learns which accounts it holds |
+   | Role listing (`credential/roles`) | yes | no Material; the same, for one account's roles |
 
-   UDS is the only carrier the daemon serves.
+   UDS is the only carrier the daemon serves. (Amended 2026-12-03: Aggregate_Retrieval and the
+   Manifest read "yes" after credential-only addressing withdrew both; `dispatch.rs` `exposed`
+   already returns false for them.)
+
+   Model-facing tooling MUST NOT expose either listing. The prohibition binds that tooling and not
+   the daemon, which serves one carrier and tells callers apart by caller verification: exposure to
+   a model is the responsibility of the run-time tooling that faces the model, and this requirement
+   states the line that tooling is held to (Rationale). What puts the listings on the far side of
+   that line is their disclosure: an account's name and email address, and which accounts one
+   person is assigned in, are the organisation's topology rather than anything that helps a model
+   name a credential in a projection request — which is the whole of what AC 4 lets enumeration
+   disclose, and neither listing is under that cap.
 
 3. *Not a core requirement.*
 4. `credential/list` MUST return enough for a model to name a credential or secret in a
@@ -1241,14 +1285,17 @@ of the sign-in's roles the material is minted for.
     MUST fail as `ROLE_NOT_ALLOWED`, a domain refusal naming the credential (Requirement 8 AC 1),
     after the AC 3 check. An absent or empty list allows only the stored pair. The list is part of
     the credential's bootstrap params, so changing it is a `credential/bootstrap` over an existing
-    credential, gated on verified presence by `presence-gated-operations` Req 1.7, and the approval
-    MUST name every listed pair.
+    credential, which AC 11 gates on verified presence by `presence-gated-operations` Req 1.7
+    wherever it would serve a pair the credential does not already serve, and the approval MUST
+    name every pair that bootstrap would store — every listed pair but the credential's own, which
+    AC 11 subtracts before the approval describes the list.
 11. A `credential/bootstrap` naming an existing `aws-idc-sso` credential, with a provider that
     changes none of the credential's stored settings, is a re-authentication: the system MUST
     replace its sign-in without a presence challenge. The stored settings are `start_url`,
     `sso_region`, `identity_type`, `account_id`, `role_name`, `allowed_roles`, and
     `boundary_policy`, compared exactly as bootstrap stores them, except `boundary_policy`, which
-    is compared by its normal form (`scoped-credentials` Requirement 1.5). A request MUST name both `account_id` and `role_name` or
+    is compared by its normal form (`scoped-credentials` Requirement 1.5), and `allowed_roles`,
+    which is compared as a set and only where it grows. A request MUST name both `account_id` and `role_name` or
     neither, as AC 1 requires of `credential/get`; naming one without the other MUST fail as
     invalid params (`-32602`) with a message that names the fields and not their values, before
     any config or keystore is read and before any provider flow runs, since a half pair would
@@ -1258,7 +1305,18 @@ of the sign-in's roles the material is minted for.
     MUST NOT prompt for an account or a role, so a re-authentication completes with no client
     selection. An omitted `allowed_roles` MUST be
     distinguishable from an empty one: absent keeps the credential's allowed list, and an empty
-    list clears it, which is a change and so gated. A `boundary_policy` named where none is
+    list clears it. The list the bootstrap stores MUST be the list the request names — or, omitted,
+    the credential's own — less the pair the credential is served for without one, so the pair the
+    sign-in is stored with MUST NOT appear in its own allowed list. The system MUST require an
+    approval for the list only WHEN that stored list is not a subset of the list on record: a
+    request naming pairs the credential already serves, or fewer of them, takes nothing new and is
+    a re-authentication, while one naming a pair the list does not hold is a replace. A client that
+    derives `allowed_roles` from the profiles an earlier sign-in created therefore sends the
+    credential's own pair back without being asked to approve what the credential already serves,
+    and a list that drops a pair narrows what it serves and so needs no approval of its own. A
+    credential whose list already holds its own pair MUST be left to clear itself by that
+    subtraction on its next `credential/bootstrap`, since the result is a narrowing; a
+    `credential/login` replaces the sign-in alone and rewrites no stored setting. A `boundary_policy` named where none is
     stored is not, by that alone, a change, since a first boundary can only narrow
     (`scoped-credentials` Requirement 2.8). A request naming any stored setting with
     another value, or a provider whose type is not the credential's source, is a replace: it
@@ -1281,13 +1339,94 @@ of the sign-in's roles the material is minted for.
     sign-in that fails, times out, or is cancelled MUST change nothing. The checks every write
     runs — drift, custody, and integrity — apply to a re-authentication unchanged; it is not a
     path around them.
+12. A `credential/bootstrap` of an `aws-idc-sso` credential MUST report the
+    account and role the sign-in is stored with, as `account_id` and `role_name` on its result,
+    whatever resolved them: the request, the credential's stored pair, a selection the client
+    answered, or a value the client supplied to a failed listing's `enter_*` step
+    (`aws-idc-sso-sign-in` 4.4), which is not a selection. A pair that no client selection resolved — a single account, a single role, or a
+    re-authentication under AC 11 — MUST be reported identically, because a client that answered
+    no picker would otherwise spend a second round trip learning what its own call stored:
+    sign-in state is the daemon's and the access token never leaves it (AC 5), so the pair the
+    commit chose reaches a client only where the daemon reports it. Neither field is Material: an
+    account id and a role name identify an assignment rather than minting anything, and they are
+    the same two values a request may supply (AC 1). The pair
+    reported is the pair the commit stored, so a sign-in that stores nothing reports neither
+    field.
+13. The API MUST provide two listings of what one `aws-idc-sso` sign-in holds.
+    `credential/accounts` takes `credential` and MUST name every account the sign-in holds, each
+    with its id, name, and email. `credential/roles` takes `credential` and `account_id` and MUST
+    name every role the sign-in holds in that account, each with its name. Each result is
+    unpaginated: it names every entry, and neither method takes a page, cursor, or limit param. A
+    result too large for the transport to frame is refused rather than split (AC 14).
+    `account_id` is required on `credential/roles` and MUST be validated as AC 2 requires, at
+    deserialize time. `credential/roles` has no `role_name` field at all, so the half pair AC 1
+    refuses cannot be presented to it: listing the accounts and listing one account's roles are
+    two operations, and one method that reads its params to decide which of them to perform is the
+    overloading Requirement 10 AC 1 prohibits.
+
+    Every entry of either listing MUST carry whether the credential would serve it under AC 10 — a
+    role when its pair equals the stored pair or appears in `allowed_roles`, an account when the
+    stored pair or any `allowed_roles` pair names that account — so a client learns that a pair
+    needs an approval before it offers that pair to a user, rather than from the first
+    `ROLE_NOT_ALLOWED` refusal. That marker MUST be computed from the credential's own stored pair
+    and `allowed_roles` and from nothing else: `credential/accounts` answers from its one
+    `ListAccounts` call and MUST NOT call `ListAccountRoles` per account to decide it. The result
+    of either listing MUST contain no Material. Neither listing is a field on `credential/list`,
+    because Requirement 13 AC 4 caps that result at what lets a model name a credential in a
+    projection request and every account and role a sign-in holds is further than that cap
+    reaches. From the
+    first general-availability release the cap is also one-way there — Requirement 11 AC 2 admits
+    a field to an existing result without a version increment, and withdrawing one afterwards is a
+    breaking change under Requirement 11 AC 3 — while until that release AC 3's pre-launch waiver
+    accepts a removal too.
+14. Both listings are credential-addressed methods under Requirement 8 AC 8: one access check
+    at dispatch, `CREDENTIAL_NOT_FOUND` for every miss, and no authorization check of their own. A
+    credential whose source is not `aws-idc-sso` MUST be refused as
+    `ROLE_SELECTION_UNSUPPORTED`, after that check, so a credential the caller cannot reach
+    never discloses its source. That is the code AC 3 reserves for an account and role a
+    credential's source does not have, rather than one of its own: a source with no sign-in holds
+    no accounts and no roles to list. Drift and custody MUST apply as they do to every serve
+    (Requirement 10 AC 10). The request's `claim` and `scope` and the credential's approval gates
+    MUST NOT take part, since each of them restricts Material and no Material is served. Verified
+    presence MUST NOT be required: `presence-gated-operations` Requirement 1.7's table gives both
+    listings a row, never gated, because the reseal of `sso_token.enc` a renewal performs is the
+    same one behind `credential/get`. The access
+    token MUST be renewed as an unattended renewal does (`aws-idc-sso-sign-in` Requirement 5.2),
+    and `REAUTH_REQUIRED` MUST be
+    reported WHEN that renewal reports re-authentication is required, WHEN Identity Center refuses
+    the access token the listing presents as revoked or invalidated — which
+    `aws-idc-sso-sign-in` Requirement 5.3 covers at every call the daemon makes with that token,
+    the listing's own included, as Requirement 8 AC 9 requires of a revoked token wherever it
+    surfaces — or WHEN the credential holds no sign-in; it MUST name the credential and its
+    remediation MUST be `credential/login` for it (Requirement 10 AC 12). Every other failure from
+    Identity Center MUST be classified as Requirement 8 AC 9 requires, against what the listing
+    presents: an `account_id` the instance refuses carries `PROVIDER_REFUSED`, a throttled,
+    unavailable, or timed-out call carries `PROVIDER_UNAVAILABLE`, and so does a failure the daemon
+    cannot place in either class. Each listing MUST be audited with the credential and the number
+    of entries served, which is what distinguishes a client orienting itself from one walking an
+    instance.
+
+    A result that would exceed the transport's line limit (`uds-transport` Requirement 8.2, 1 MiB
+    including the terminator) MUST be refused rather than emitted, as `INTERNAL` with a
+    `data.reason` of `result_too_large` naming the credential and the listing. A client bounds the
+    response it reads to that same limit and reports a longer one as a decode failure
+    (`uds-transport` Requirement 10.7), so an emitted oversized line arrives truncated and
+    surfaces as the daemon being broken rather than as anything the user can act on.
+    `INTERNAL` is the code for a failure with no action for the caller: nothing the request
+    carried is wrong, and a retry of the same listing is no smaller. It is not
+    `VALIDATION_ERROR`, which names a check a value the caller sent has failed, nor
+    `PROVIDER_UNAVAILABLE`, which a retry clears (Requirement 8 AC 9). No new
+    error code is introduced.
 
 ### What the sign-in grants
 
 A caller allowed to get the credential can get its stored pair and the pairs its allowed list
 names, and no other, even when the sign-in holds more (AC 10). The user approves that set when
 bootstrapping the credential. A listed pair the user does not hold fails as Identity Center's
-refusal, reported as `PROVIDER_UNAVAILABLE`.
+refusal, reaching the caller under the code AC 9 gives the error Identity Center returned: a
+refusal of the request is `PROVIDER_REFUSED`, and one Identity Center reports as an invalid access
+token is `REAUTH_REQUIRED`, whose remedy is a login. Either way the answer is permanent for the
+request as sent — the assignment is missing, not the service.
 
 ### Who signed in
 
@@ -1317,9 +1456,10 @@ credential in.
 
 ### Open questions
 
-- **A code for a role the user does not hold.** `PROVIDER_UNAVAILABLE` reads as transient, but
-  Identity Center's refusal is not. Whether it gets its own code, under Requirement 8 AC 5's
-  additive-only rule, is open.
+- **A code for a role the user does not hold.** **Resolved:** the code AC 9 gives the error
+  Identity Center returns, with no code reserved for that refusal alone — `PROVIDER_REFUSED` for a
+  refusal of the request, `REAUTH_REQUIRED` for one reported as an invalid access token. What a
+  client needs to know is the same in each case: stop retrying, and show the message.
 - **Background refresh of selected pairs.** The background loop warms each credential's stored
   pair. A selected pair renews when a request finds its cached entry within a minute of expiry.
 - **An identity record for `aws-idc-sso`.** **Resolved:** a fresh sign-in resolves the signed-in

@@ -42,6 +42,23 @@ fn checked<E: serde::de::Error>(field: &str, name: &str) -> Result<(), E> {
     validate_name(name).map_err(|_| E::custom(format!("{field}: {NAME_RULE}")))
 }
 
+/// Whether an access key id can be signed with: it rides in the Authorization header, and the SDK
+/// signer panics on a byte a header cannot carry.
+pub fn signable_key_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Why an access key id was refused. Never carries the id, which may hold terminal escapes.
+pub const KEY_ID_RULE: &str = "access_key_id: must be non-empty printable ASCII with no spaces";
+
+fn key_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let id = String::deserialize(deserializer)?;
+    if !signable_key_id(&id) {
+        return Err(serde::de::Error::custom(KEY_ID_RULE));
+    }
+    Ok(id)
+}
+
 /// An `https://` endpoint URL, checked at deserialize time.
 ///
 /// These strings arrive from any local uid and become the daemon's outbound POST target. Two
@@ -164,6 +181,12 @@ fn optional_account_id<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     optional_checked(deserializer, check_account_id)
+}
+
+fn account_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    check_account_id(&value).map_err(serde::de::Error::custom)?;
+    Ok(value)
 }
 
 fn optional_role_name<'de, D: serde::Deserializer<'de>>(
@@ -395,6 +418,80 @@ pub struct CredentialSummary {
     /// its content.
     #[serde(default)]
     pub tags: crate::tags::Tags,
+}
+
+/// What one `aws-idc-sso` sign-in holds, account by account.
+///
+/// No Material, but it names every account one person is assigned in, which is the
+/// organisation's topology rather than anything that helps a model name a credential — so, like
+/// [`METHOD_CREDENTIAL_ROLES`], it is Unix socket only and never a model-facing carrier
+/// (Requirement 13 AC 2).
+pub const METHOD_CREDENTIAL_ACCOUNTS: &str = "credential/accounts";
+
+/// What one `aws-idc-sso` sign-in holds in one account.
+///
+/// Its own method rather than [`METHOD_CREDENTIAL_ACCOUNTS`] with an optional `account_id`:
+/// listing the accounts and listing one account's roles are two operations, and a method that
+/// reads its params to decide which it is performing is the overloading Requirement 10 AC 1
+/// prohibits.
+pub const METHOD_CREDENTIAL_ROLES: &str = "credential/roles";
+
+/// Params for [`METHOD_CREDENTIAL_ACCOUNTS`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountsParams {
+    #[serde(deserialize_with = "credential_name")]
+    pub credential: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Params for [`METHOD_CREDENTIAL_ROLES`]. `account_id` is required and checked here, so no
+/// request can present half a pair (Requirement 17 AC 13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RolesParams {
+    #[serde(deserialize_with = "credential_name")]
+    pub credential: String,
+    #[serde(deserialize_with = "account_id")]
+    pub account_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Result of [`METHOD_CREDENTIAL_ACCOUNTS`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountsResult {
+    pub credential: String,
+    pub accounts: Vec<AccountEntry>,
+}
+
+/// One account the sign-in holds. `servable` is whether the credential would serve a pair in this
+/// account under Requirement 17 AC 10 — its stored pair, or an `allowed_roles` pair, names the
+/// account — so a client learns that a pair needs an approval before it offers that pair to a
+/// user, rather than from the first `ROLE_NOT_ALLOWED`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountEntry {
+    pub id: String,
+    pub name: String,
+    pub email: String,
+    pub servable: bool,
+}
+
+/// Result of [`METHOD_CREDENTIAL_ROLES`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolesResult {
+    pub credential: String,
+    pub account_id: String,
+    pub roles: Vec<RoleEntry>,
+}
+
+/// One role the sign-in holds in the account asked about, with [`AccountEntry::servable`]'s
+/// meaning read over the pair itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleEntry {
+    pub name: String,
+    pub servable: bool,
 }
 
 /// Params for [`METHOD_PROFILE_DESCRIBE`]: exactly one profile, required.
@@ -954,7 +1051,8 @@ pub struct OkResult {}
 
 /// `credential/bootstrap`'s result. Empty for most providers; an `aws-login` bootstrap names the
 /// credential it saved and who signed in (`aws-login-identity` Requirements 1.4 and 4.4), and
-/// never a token.
+/// never a token. An `aws-idc-sso` bootstrap names the account and role its sign-in is stored
+/// with, whatever resolved them (`credential-retrieval-api` Requirement 17 AC 12).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BootstrapResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -964,6 +1062,10 @@ pub struct BootstrapResult {
     /// What became of the boundary the request named, when it named one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary: Option<BoundarySetResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_name: Option<String>,
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -999,6 +1101,7 @@ pub struct ImportProfile {
     #[zeroize(skip)]
     #[serde(rename = "credential")]
     pub name: String,
+    /// Checked by [`crate::import::decide`], not at decode: an unsignable one skips its profile.
     #[zeroize(skip)]
     pub access_key_id: String,
     /// The long-term secret access key. MUST NOT appear in logs or Debug output.
@@ -1299,12 +1402,21 @@ pub struct ProviderParamsSso {
     /// list a credential already has, so an empty list is the only way to clear one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_roles: Option<Vec<crate::config::RolePair>>,
+    /// Sign in with the device-code flow. Absent selects authorization code, whatever the
+    /// credential stored before (`aws-idc-sso-sign-in` Requirement 1.3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote: bool,
+    /// Fixed loopback port for the authorization-code redirect, `1024..=65535`. Refused beside
+    /// `remote`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_port: Option<u16>,
 }
 
 /// IAM-user provider params — contains secret material; Debug redacts `secret_access_key`.
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct ProviderParamsIamUser {
     #[zeroize(skip)]
+    #[serde(deserialize_with = "key_id")]
     pub access_key_id: String,
     /// The long-term secret access key. MUST NOT appear in logs or Debug output.
     pub secret_access_key: String,
@@ -1565,6 +1677,36 @@ pub enum ProgressParams {
     SelectAccount { accounts: Vec<AccountInfo> },
     /// SSO role selection required. The client shows the list and sends a respond notification.
     SelectRole { roles: Vec<String> },
+    /// Identity Center would not list the sign-in's accounts, so there are no choices to offer:
+    /// the client asks for an account id and sends it as a respond notification
+    /// (`aws-idc-sso-sign-in` 4.4).
+    ///
+    /// Its own step type, not a [`SelectAccount`](Self::SelectAccount) with an empty list: a
+    /// client that renders a picker cannot render one here, and the answer is checked against the
+    /// same rule `account_id` takes on a request rather than against a list.
+    ///
+    /// `reason` is [`REASON_LISTING_REFUSED`](crate::rpc::REASON_LISTING_REFUSED) or
+    /// [`REASON_LISTING_UNAVAILABLE`](crate::rpc::REASON_LISTING_UNAVAILABLE), and `detail` is
+    /// Identity Center's own text where it gave one, so a client keys on the value and never on
+    /// the text.
+    EnterAccountId {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// The role half, with [`EnterAccountId`](Self::EnterAccountId)'s fields: sent after an
+    /// answered `enter_account_id`, or alone when the account is settled and only the role
+    /// listing failed (4.4).
+    ///
+    /// `account_id` is the account the role will be in — the settled one, or the one the client
+    /// has just entered — and is always present. It is the only account field every path here can
+    /// promise: where the account listing itself failed there is no name or email to send.
+    EnterRoleName {
+        reason: String,
+        account_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
     /// IAM-user MFA code required. The client prompts stdin and sends a respond notification.
     MfaRequired { serial: String },
     /// An OAuth authorization-code flow is waiting on the browser. The client opens `url`; the
@@ -1592,6 +1734,63 @@ pub enum ProgressParams {
 mod tests {
     use super::*;
     use crate::rpc::{Id, Request, Response, Version, CODE_INVALID_PARAMS};
+
+    /// An access key id decodes, unchanged, as bootstrap params exactly when a request header can
+    /// carry it (`signable_key_id`), and is refused at decode otherwise: the SDK signer panics on
+    /// an id it cannot put in a header. An import profile decodes every id unchanged, since
+    /// `import::decide` skips that one profile rather than failing the call.
+    fn assert_key_id_decodes_only_when_signable(id: &str) {
+        let printable = !id.is_empty() && id.bytes().all(|b| b.is_ascii_graphic());
+        let fields = serde_json::json!({
+            "credential": "work",
+            "access_key_id": id,
+            "secret_access_key": "s",
+            "region": "us-east-1",
+        });
+        match serde_json::from_value::<ProviderParamsIamUser>(fields.clone()) {
+            Ok(p) => assert!(
+                printable && p.access_key_id == id,
+                "accepted {id:?} as {:?}",
+                p.access_key_id
+            ),
+            Err(e) => assert!(
+                !printable && e.to_string().contains("access_key_id"),
+                "refused {id:?}: {e}"
+            ),
+        }
+        let profile = serde_json::from_value::<ImportProfile>(fields).expect("an import decodes");
+        assert_eq!(profile.access_key_id, id);
+    }
+
+    /// Every ASCII byte, a non-ASCII one, the empty id, and real-shaped long-term and session ids.
+    #[test]
+    fn an_access_key_id_decodes_only_when_a_header_can_carry_it() {
+        (0u8..=127)
+            .map(|b| format!("AKIA{}", b as char))
+            .chain(
+                [
+                    "AKIA\u{e9}",
+                    "",
+                    "AKIAIOSFODNN7EXAMPLE",
+                    "ASIAIOSFODNN7EXAMPLE",
+                ]
+                .map(String::from),
+            )
+            .for_each(|id| assert_key_id_decodes_only_when_signable(&id));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn an_arbitrary_access_key_id_decodes_only_when_a_header_can_carry_it(
+            id in proptest::prop_oneof![
+                proptest::arbitrary::any::<String>(),
+                "(AKIA|ASIA)[A-Z0-9]{16}",
+                "(AKIA|ASIA)[A-Z0-9]{0,16}[\\x00-\\x1f\\x7f ]",
+            ]
+        ) {
+            assert_key_id_decodes_only_when_signable(&id);
+        }
+    }
 
     /// The endpoint check is the daemon's only defense against being told to POST a PKCE
     /// verifier and a refresh token somewhere in cleartext. Asserted through `Request::params_as`,
@@ -2044,6 +2243,8 @@ mod tests {
                 role_name: "Admin".into(),
                 identity_type: Default::default(),
                 allowed_roles: Vec::new(),
+                remote: false,
+                callback_port: None,
             }),
             CredentialSource::AwsIamUser(IamUserConfig {
                 region: "us-east-1".into(),

@@ -448,6 +448,8 @@ mod tests {
                 role_name: "Developer".into(),
                 identity_type: Default::default(),
                 allowed_roles: Vec::new(),
+                remote: false,
+                callback_port: None,
             }),
         );
         let store = CredentialStore::new(
@@ -457,7 +459,7 @@ mod tests {
             Arc::new(tokio::sync::Mutex::new(())),
             crate::credential_store::records_verified(),
         )
-        .with_sts_endpoint(sts.to_owned());
+        .with_sts_endpoint(Some(sts.to_owned()));
         if base {
             store.inject_for_test(
                 UID,

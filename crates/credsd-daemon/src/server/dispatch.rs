@@ -50,18 +50,19 @@ use credsd_core::providers::sso::LogoutEnded;
 use credsd_core::providers::ReauthInput;
 use credsd_core::rpc::ScopeDetail;
 use credsd_core::rpc::{
-    Claim, ConfigGetParams, ConfigGetResult, ConfigSetParams, ConfigUnsetParams, CredentialEntry,
-    CredentialLogoutParams, CredentialRemoveParams, CredentialResult, CredentialSourceType,
-    CredentialSummary, CredentialTagParams, CredentialType, DescribeParams, DomainCode,
-    EnvRemoveParams, GetBatchParams, GetBatchResult, GetParams, HealthResult, ListParams,
-    ListResult, LogoutResult, Material, OkResult, ProfileManifest, Projection, Provenance,
-    ProviderLogout, Request, Response, RpcError, SessionStatus, METHOD_BOUNDARY_GET,
+    AccountEntry, AccountsParams, AccountsResult, Claim, ConfigGetParams, ConfigGetResult,
+    ConfigSetParams, ConfigUnsetParams, CredentialEntry, CredentialLogoutParams,
+    CredentialRemoveParams, CredentialResult, CredentialSourceType, CredentialSummary,
+    CredentialTagParams, CredentialType, DescribeParams, DomainCode, EnvRemoveParams,
+    GetBatchParams, GetBatchResult, GetParams, HealthResult, ListParams, ListResult, LogoutResult,
+    Material, OkResult, ProfileManifest, Projection, Provenance, ProviderLogout, Request, Response,
+    RoleEntry, RolesParams, RolesResult, RpcError, SessionStatus, METHOD_BOUNDARY_GET,
     METHOD_BOUNDARY_SET, METHOD_BOUNDARY_UNSET, METHOD_CONFIG_GET, METHOD_CONFIG_SET,
-    METHOD_CONFIG_UNSET, METHOD_CREDENTIAL_BOOTSTRAP, METHOD_CREDENTIAL_GET,
-    METHOD_CREDENTIAL_IMPORT, METHOD_CREDENTIAL_LIST, METHOD_CREDENTIAL_LOGIN,
-    METHOD_CREDENTIAL_LOGOUT, METHOD_CREDENTIAL_REMOVE, METHOD_CREDENTIAL_TAG,
-    METHOD_ENVIRONMENT_CREDENTIALS, METHOD_ENV_REMOVE, METHOD_FILE_REVALIDATE,
-    METHOD_PROFILE_DESCRIBE, METHOD_SYSTEM_HEALTH,
+    METHOD_CONFIG_UNSET, METHOD_CREDENTIAL_ACCOUNTS, METHOD_CREDENTIAL_BOOTSTRAP,
+    METHOD_CREDENTIAL_GET, METHOD_CREDENTIAL_IMPORT, METHOD_CREDENTIAL_LIST,
+    METHOD_CREDENTIAL_LOGIN, METHOD_CREDENTIAL_LOGOUT, METHOD_CREDENTIAL_REMOVE,
+    METHOD_CREDENTIAL_ROLES, METHOD_CREDENTIAL_TAG, METHOD_ENVIRONMENT_CREDENTIALS,
+    METHOD_ENV_REMOVE, METHOD_FILE_REVALIDATE, METHOD_PROFILE_DESCRIBE, METHOD_SYSTEM_HEALTH,
 };
 use credsd_core::tags::Tags;
 
@@ -178,6 +179,12 @@ pub struct Daemon {
     pub presence: Arc<Presence>,
     /// Each caller's integrity record (drift-detection Requirement 10).
     pub integrity: Arc<Integrity>,
+    /// Where a bootstrap or import names its new material's Principal (`aws-identity-replace`
+    /// Requirement 1.1), and where each caller's store sends scope layers. `None` resolves STS from
+    /// the credential's region, which is every production daemon. A test daemon starts on a closed
+    /// port, so no case reaches real STS and a lookup there fails at once; a case that wants an
+    /// answer points it at its own mock.
+    pub sts_endpoint: Option<String>,
 }
 
 /// RAII guard for the per-uid slot from [`Daemon::claim_login`]. The connection handler moves
@@ -231,6 +238,7 @@ impl Daemon {
             callers_root,
             presence,
             integrity,
+            sts_endpoint: cfg!(test).then(|| "http://127.0.0.1:9".to_owned()),
         }
     }
 
@@ -363,13 +371,16 @@ impl Daemon {
                     .map_err(|e| e.message)
             })
         };
-        let store = Arc::new(CredentialStore::new(
-            uid,
-            &credentials,
-            self.encryption.clone(),
-            self.bootstrap_lock(uid),
-            records_check,
-        ));
+        let store = Arc::new(
+            CredentialStore::new(
+                uid,
+                &credentials,
+                self.encryption.clone(),
+                self.bootstrap_lock(uid),
+                records_check,
+            )
+            .with_sts_endpoint(self.sts_endpoint.clone()),
+        );
         // A renewal seals material for whatever the records name, so records that did not verify
         // at load get no refresh loop. They stay enumerable from `config`. Records that verified
         // here can drift later without a request to reload them, so every renewal also runs the
@@ -512,6 +523,8 @@ pub(crate) enum Method {
     CredentialRemove,
     CredentialLogout,
     CredentialTag,
+    CredentialAccounts,
+    CredentialRoles,
     BoundarySet,
     BoundaryUnset,
     BoundaryGet,
@@ -548,6 +561,8 @@ impl Method {
             METHOD_CREDENTIAL_REMOVE => Some(Self::CredentialRemove),
             METHOD_CREDENTIAL_LOGOUT => Some(Self::CredentialLogout),
             METHOD_CREDENTIAL_TAG => Some(Self::CredentialTag),
+            METHOD_CREDENTIAL_ACCOUNTS => Some(Self::CredentialAccounts),
+            METHOD_CREDENTIAL_ROLES => Some(Self::CredentialRoles),
             METHOD_BOUNDARY_SET => Some(Self::BoundarySet),
             METHOD_BOUNDARY_UNSET => Some(Self::BoundaryUnset),
             METHOD_BOUNDARY_GET => Some(Self::BoundaryGet),
@@ -590,7 +605,9 @@ impl Method {
             Self::ConfigUnset => Self::CredentialRemove,
             Self::CredentialRemove => Self::CredentialLogout,
             Self::CredentialLogout => Self::CredentialTag,
-            Self::CredentialTag => Self::BoundarySet,
+            Self::CredentialTag => Self::CredentialAccounts,
+            Self::CredentialAccounts => Self::CredentialRoles,
+            Self::CredentialRoles => Self::BoundarySet,
             Self::BoundarySet => Self::BoundaryUnset,
             Self::BoundaryUnset => Self::BoundaryGet,
             Self::BoundaryGet => Self::EnvRemove,
@@ -635,7 +652,50 @@ impl Method {
             | Self::Describe
             | Self::Health
             | Self::ConfigGet
+            | Self::CredentialAccounts
+            | Self::CredentialRoles
             | Self::BoundaryGet
+            | Self::RequestGet
+            | Self::RequestList
+            | Self::RequestWithdraw
+            | Self::PresenceEnroll
+            | Self::PresenceRevoke
+            | Self::PresenceStatus => false,
+        }
+    }
+
+    /// Whether the method serves from a caller's load-bearing records, and so must pass the
+    /// shared drift and custody check `serve_refusal` runs (`credential-retrieval-api`
+    /// Requirement 10 AC 10, Requirement 17 AC 14). Exhaustive: a new method does not compile
+    /// until it is classified, and a method classified as serving is driven against both a drift
+    /// and a custody breach by `e2e::every_serve_path_refuses_while_its_records_are_unverified`.
+    pub(crate) fn serves_from_records(self) -> bool {
+        match self {
+            Self::Get
+            | Self::GetBatch
+            | Self::CredentialAccounts
+            | Self::CredentialRoles
+            | Self::BoundaryGet => true,
+            // Writers reach the same check through the write path, not through a serve. The rest
+            // read no caller record: enumeration and liveness answer from the daemon's own state,
+            // and the presence methods answer from the registry.
+            Self::ConfigSet
+            | Self::ConfigGet
+            | Self::ConfigUnset
+            | Self::CredentialRemove
+            | Self::CredentialLogout
+            | Self::CredentialTag
+            | Self::BoundarySet
+            | Self::BoundaryUnset
+            | Self::EnvRemove
+            | Self::FileRevalidate
+            | Self::ProfileBootstrap
+            | Self::ProfileLogin
+            | Self::ProfileImport
+            | Self::RequestApprove
+            | Self::List
+            | Self::Describe
+            | Self::Health
             | Self::RequestGet
             | Self::RequestList
             | Self::RequestWithdraw
@@ -676,6 +736,12 @@ pub(crate) fn exposed(method: Method, carrier: Carrier) -> bool {
         (Method::CredentialLogout, Carrier::Stdio) => false,
         (Method::CredentialTag, Carrier::Uds) => true,
         (Method::CredentialTag, Carrier::Stdio) => false,
+        // The listings of one sign-in — no Material, but every account and role one person holds
+        // is the organisation's topology, which is further than AC 4 lets enumeration reach.
+        (Method::CredentialAccounts, Carrier::Uds) => true,
+        (Method::CredentialAccounts, Carrier::Stdio) => false,
+        (Method::CredentialRoles, Carrier::Uds) => true,
+        (Method::CredentialRoles, Carrier::Stdio) => false,
         // Boundary management — UDS only; a model must never loosen or read its own limits.
         (Method::BoundarySet, Carrier::Uds) => true,
         (Method::BoundarySet, Carrier::Stdio) => false,
@@ -755,6 +821,8 @@ async fn handle(
         Method::CredentialRemove => credential_remove(request, peer, daemon).await,
         Method::CredentialLogout => credential_logout(request, peer, daemon).await,
         Method::CredentialTag => credential_tag(request, peer, daemon).await,
+        Method::CredentialAccounts => credential_accounts(request, peer, daemon).await,
+        Method::CredentialRoles => credential_roles(request, peer, daemon).await,
         Method::BoundarySet => crate::server::boundary::set(request, peer, daemon).await,
         Method::BoundaryUnset => crate::server::boundary::unset(request, peer, daemon).await,
         Method::BoundaryGet => crate::server::boundary::get(request, peer, daemon),
@@ -1459,6 +1527,31 @@ fn describe(request: &Request, peer: &PeerInfo, daemon: &Daemon) -> Result<Value
     })
 }
 
+/// A renewal that failed with nothing valid left to serve. `DomainCode` is an open enum, so a
+/// client built before `PROVIDER_REFUSED` existed reads this text and nothing else: the verdict
+/// has to be in the words as well as in the code.
+fn renewal_failed(
+    code: DomainCode,
+    credential: &str,
+    subject: Subject<'_>,
+    cause: &str,
+) -> RpcError {
+    let verdict = match code {
+        DomainCode::ProviderRefused => "refused",
+        DomainCode::ConfigInvalid => "invalid",
+        _ => "unavailable",
+    };
+    RpcError::domain(
+        code,
+        match subject {
+            Subject::Credential => format!("credential '{credential}' {verdict}: {cause}"),
+            Subject::Environment(environment) => {
+                format!("env '{environment}' credential {verdict}: {cause}")
+            }
+        },
+    )
+}
+
 /// Map a store [`Lookup`] onto a wire result or a domain failure.
 ///
 /// The `Unknown` / `Unavailable` / `ReauthRequired` / wrong-type branches are the HTTP
@@ -1535,14 +1628,23 @@ fn lookup_to_result(
                 ),
             })
         }
-        Lookup::Unavailable(cause) => Err(RpcError::domain(
+        Lookup::Unavailable(cause) => Err(renewal_failed(
             DomainCode::ProviderUnavailable,
-            match subject {
-                Subject::Credential => format!("credential '{credential}' unavailable: {cause}"),
-                Subject::Environment(environment) => {
-                    format!("env '{environment}' credential unavailable: {cause}")
-                }
-            },
+            &credential,
+            subject,
+            &cause,
+        )),
+        Lookup::Refused(cause) => Err(renewal_failed(
+            DomainCode::ProviderRefused,
+            &credential,
+            subject,
+            &cause,
+        )),
+        Lookup::Invalid(cause) => Err(renewal_failed(
+            DomainCode::ConfigInvalid,
+            &credential,
+            subject,
+            &cause,
         )),
         Lookup::Unknown => Err(match subject {
             Subject::Credential => credential_not_found(),
@@ -1642,6 +1744,25 @@ fn environment_miss(error: RpcError) -> RpcError {
     } else {
         error
     }
+}
+
+/// Which code a provider failure carries. The classification is the provider's
+/// (`providers::sdk_failure`), not this layer's; this only reads it. Anything that is not a
+/// provider's answer is the daemon's own failure, which the error table maps to `INTERNAL`.
+pub(crate) fn provider_code(error: &credsd_core::error::DaemonError) -> DomainCode {
+    use credsd_core::error::DaemonError;
+    match error {
+        DaemonError::ProviderRefused(_) => DomainCode::ProviderRefused,
+        DaemonError::Provider(_) => DomainCode::ProviderUnavailable,
+        DaemonError::ConfigInvalid(_) => DomainCode::ConfigInvalid,
+        _ => DomainCode::Internal,
+    }
+}
+
+/// A provider failure under that code, worded as the provider worded it: its `detail()`, since the
+/// client re-categorizes a refusal and would otherwise show the category twice.
+pub(crate) fn provider_failure(error: credsd_core::error::DaemonError) -> RpcError {
+    RpcError::domain(provider_code(&error), error.detail())
 }
 
 /// The one failure every credential-addressed miss returns, whatever its cause (Requirement 8
@@ -2544,6 +2665,231 @@ fn clear_session(data_dir: &std::path::Path) -> Result<bool, RpcError> {
     }
     Ok(deleted || !kept)
 }
+/// What a listing serves from, after the one access check every credential-addressed method takes
+/// (Requirement 8 AC 8) and the drift and custody checks every serve takes (Requirement 10 AC 10).
+struct Listing {
+    uid: u32,
+    provider: credsd_core::providers::sso::SsoProvider,
+    serves: credsd_core::config::SsoConfig,
+    store: Arc<crate::credential_store::CredentialStore>,
+}
+
+/// A listing's subject: the credential, if the caller holds it and its source has accounts and
+/// roles to list. A credential the caller cannot reach misses before its source is read, so the
+/// miss never discloses that source (AC 14).
+fn listing_of(credential: &str, peer: &PeerInfo, daemon: &Daemon) -> Result<Listing, RpcError> {
+    let uid = credential_access(peer)?;
+    let caller = daemon.caller_state(uid);
+    if let Some(refusal) = serve_refusal(daemon, uid, &caller, None, Some(credential)) {
+        return Err(refusal);
+    }
+    let source = caller
+        .credentials
+        .get(credential)
+        .ok_or_else(credential_not_found)?;
+    let CredentialSource::AwsIdcSso(serves) = source else {
+        return Err(RpcError::domain(
+            DomainCode::RoleSelectionUnsupported,
+            format!(
+                "credential '{credential}' is a {} credential; only an aws-idc-sso credential has \
+                 accounts and roles to list",
+                source.type_name()
+            ),
+        ));
+    };
+    let provider = credsd_core::providers::sso::SsoProvider::new(
+        credential.to_owned(),
+        serves.clone(),
+        daemon.encryption.clone(),
+        platform::caller_root(uid)
+            .join("credentials")
+            .join(credential),
+    );
+    #[cfg(test)]
+    let provider = match tests::SSO_ENDPOINT.with(|url| url.borrow().clone()) {
+        Some(url) => provider.with_endpoint(url),
+        None => provider,
+    };
+    Ok(Listing {
+        uid,
+        provider,
+        serves: serves.clone(),
+        store: caller.store.clone(),
+    })
+}
+
+/// Run one listing against Identity Center through the renewal the credential store already
+/// defines: the caller's write lock on the renewal budget, with the shared verification inside the
+/// hold (Requirement 17 AC 14). The renewal the listing's token needs is that renewal, so a second
+/// lock here would skip the verification and race a concurrent `credential/get` on the rotating
+/// refresh token.
+async fn listed<T>(
+    listing: &Listing,
+    credential: &str,
+    call: impl AsyncFnOnce(&credsd_core::providers::sso::SsoProvider) -> credsd_core::error::Result<T>,
+) -> Result<T, RpcError> {
+    listing
+        .store
+        .under_renewal_lock(listing.uid, async || call(&listing.provider).await)
+        .await
+        .map_err(|error| listing_failure(credential, error))
+}
+
+/// `value` if the response carrying it frames, else the refusal AC 14 requires of a listing whose
+/// result the transport cannot carry. A client bounds the line it reads to the same limit
+/// (`uds-transport` Requirement 10.7), so an oversized line emitted here would reach it truncated
+/// and read as the daemon being broken.
+///
+/// `INTERNAL` because nothing the request carried is wrong and a retry of the same listing is no
+/// smaller: there is no action for the caller, which is what distinguishes it from
+/// `VALIDATION_ERROR` and from the `PROVIDER_UNAVAILABLE` a retry clears.
+fn framed(
+    request: &Request,
+    method: &str,
+    credential: &str,
+    value: Value,
+) -> Result<Value, RpcError> {
+    let framed =
+        credsd_core::rpc::codec::encode_response(&Response::success(request.id.clone(), &value))
+            .map(|line| line.len() <= credsd_core::rpc::codec::MAX_LINE_LEN)
+            .unwrap_or(false);
+    if framed {
+        return Ok(value);
+    }
+    tracing::warn!(
+        event = "credential.listing_too_large",
+        credential,
+        method,
+        "listing refused: the result does not fit one protocol line"
+    );
+    Err(RpcError::domain(
+        DomainCode::Internal,
+        format!(
+            "the {method} of credential '{credential}' does not fit in one \
+             {} byte protocol line",
+            credsd_core::rpc::codec::MAX_LINE_LEN
+        ),
+    )
+    .with_reason(credsd_core::rpc::REASON_RESULT_TOO_LARGE))
+}
+
+/// A listing's failure as the caller reads it (AC 14): the class the provider assigned, and
+/// `PROVIDER_UNAVAILABLE` for a failure it placed in neither class. A refused or absent sign-in is
+/// the credential's own `credential/login` (Requirement 10 AC 12).
+fn listing_failure(credential: &str, error: credsd_core::error::DaemonError) -> RpcError {
+    use credsd_core::error::DaemonError;
+    match &error {
+        DaemonError::ReauthRequired(_) => RpcError::reauth_required_for_credential(
+            credential,
+            format!(
+                "credential '{credential}' requires re-authentication ({})",
+                error.detail()
+            ),
+            format!("creds login --credential {credential}"),
+        ),
+        DaemonError::ProviderRefused(_) => {
+            RpcError::domain(DomainCode::ProviderRefused, error.detail())
+        }
+        _ => RpcError::domain(DomainCode::ProviderUnavailable, error.detail()),
+    }
+}
+
+/// Whether the credential would serve any pair in `account_id`: its stored pair, or one of its
+/// `allowed_roles`, names that account. Read over the `ListAccounts` page in hand, never by
+/// walking an account's roles (Requirement 17 AC 13).
+fn serves_account(serves: &credsd_core::config::SsoConfig, account_id: &str) -> bool {
+    serves.account_id == account_id
+        || serves
+            .allowed_roles
+            .iter()
+            .any(|pair| pair.account_id == account_id)
+}
+
+/// Whether the credential would serve `account_id`/`role_name` under Requirement 17 AC 10.
+fn serves_pair(serves: &credsd_core::config::SsoConfig, account_id: &str, role_name: &str) -> bool {
+    (serves.account_id == account_id && serves.role_name == role_name)
+        || serves
+            .allowed_roles
+            .iter()
+            .any(|pair| pair.account_id == account_id && pair.role_name == role_name)
+}
+
+/// `credential/accounts`: every account one `aws-idc-sso` sign-in holds (Requirement 17 AC 13).
+async fn credential_accounts(
+    request: &Request,
+    peer: &PeerInfo,
+    daemon: &Daemon,
+) -> Result<Value, RpcError> {
+    let params: AccountsParams = request.params_as()?;
+    let listing = listing_of(&params.credential, peer, daemon)?;
+    let listed = listed(&listing, &params.credential, async |provider| {
+        provider.accounts().await
+    })
+    .await?;
+    let accounts: Vec<AccountEntry> = listed
+        .into_iter()
+        .map(|(id, name, email)| AccountEntry {
+            servable: serves_account(&listing.serves, &id),
+            id,
+            name,
+            email,
+        })
+        .collect();
+    tracing::info!(
+        event = "credential.accounts_listed",
+        uid = listing.uid,
+        credential = %params.credential,
+        entries = accounts.len(),
+        "listed the accounts of a sign-in"
+    );
+    let result = to_value(AccountsResult {
+        credential: params.credential.clone(),
+        accounts,
+    })?;
+    framed(
+        request,
+        METHOD_CREDENTIAL_ACCOUNTS,
+        &params.credential,
+        result,
+    )
+}
+
+/// `credential/roles`: every role one `aws-idc-sso` sign-in holds in one account (AC 13).
+async fn credential_roles(
+    request: &Request,
+    peer: &PeerInfo,
+    daemon: &Daemon,
+) -> Result<Value, RpcError> {
+    let params: RolesParams = request.params_as()?;
+    let listing = listing_of(&params.credential, peer, daemon)?;
+    let account_id = params.account_id.clone();
+    let listed = listed(&listing, &params.credential, async |provider| {
+        provider.account_roles(&account_id).await
+    })
+    .await?;
+    let roles: Vec<RoleEntry> = listed
+        .into_iter()
+        .map(|name| RoleEntry {
+            servable: serves_pair(&listing.serves, &params.account_id, &name),
+            name,
+        })
+        .collect();
+    tracing::info!(
+        event = "credential.roles_listed",
+        uid = listing.uid,
+        credential = %params.credential,
+        account_id = %params.account_id,
+        entries = roles.len(),
+        "listed the roles of a sign-in in one account"
+    );
+    let result = to_value(RolesResult {
+        credential: params.credential.clone(),
+        account_id: params.account_id.clone(),
+        roles,
+    })?;
+    framed(request, METHOD_CREDENTIAL_ROLES, &params.credential, result)
+}
+
 /// `credential/tag`: replace a credential's tags. No presence gate: tags carry no authority
 /// (credential-tags Requirement 5.1), but the write goes through the same drift check and seal as
 /// every other edit to `credentials.toml`.
@@ -2881,7 +3227,7 @@ fn apply_env_remove(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::server::routes::DenyReason;
     use credsd_core::config::credentials::CredentialSource;
@@ -2953,6 +3299,8 @@ mod tests {
                     role_name: "Developer".into(),
                     identity_type: Default::default(),
                     allowed_roles: Vec::new(),
+                    remote: false,
+                    callback_port: None,
                 }),
             );
         }
@@ -3021,6 +3369,84 @@ mod tests {
             Outcome::Error(e) => e.domain_code(),
             Outcome::Result(_) => None,
         }
+    }
+
+    /// The message is the provider's detail, never the rendered error: the client re-adds the
+    /// category for a refusal, so a prefixed message would reach the user carrying it twice.
+    #[test]
+    fn a_provider_failure_sends_the_detail_not_the_rendered_error() {
+        use credsd_core::error::{prefixes, DaemonError};
+
+        for (error, code) in [
+            (
+                DaemonError::provider_refused("the MFA code is invalid"),
+                DomainCode::ProviderRefused,
+            ),
+            (
+                DaemonError::provider("STS did not answer"),
+                DomainCode::ProviderUnavailable,
+            ),
+            (
+                DaemonError::Encryption("seal failed".into()),
+                DomainCode::Internal,
+            ),
+        ] {
+            let detail = error.detail();
+            let wire = provider_failure(error);
+            assert_eq!(wire.domain_code(), Some(code));
+            assert_eq!(wire.message, detail);
+            assert_eq!(prefixes(&wire.message), 0, "{}", wire.message);
+            let shown = credsd_core::rpc::uds::error_to_daemon(None, wire).to_string();
+            assert!(prefixes(&shown) <= 1, "{shown}");
+        }
+    }
+
+    /// The two renewal failures reach the caller under different codes, and say which they were
+    /// in the message too: a client that decodes the newer code to `Unknown` has only the text.
+    #[test]
+    fn a_refused_renewal_is_permanent_and_an_unavailable_one_is_not() {
+        let refused = lookup_to_result(
+            "keys".into(),
+            Lookup::Refused("The security token included in the request is invalid".into()),
+            Subject::Credential,
+        )
+        .expect_err("refused");
+        assert_eq!(refused.domain_code(), Some(DomainCode::ProviderRefused));
+        assert!(
+            refused.message.contains("credential 'keys' refused"),
+            "{}",
+            refused.message
+        );
+
+        let refused_env = lookup_to_result(
+            "keys".into(),
+            Lookup::Refused("The security token included in the request is invalid".into()),
+            Subject::Environment("dev"),
+        )
+        .expect_err("refused");
+        assert!(
+            refused_env.message.contains("env 'dev' credential refused"),
+            "{}",
+            refused_env.message
+        );
+
+        let unavailable = lookup_to_result(
+            "keys".into(),
+            Lookup::Unavailable("connection timed out".into()),
+            Subject::Credential,
+        )
+        .expect_err("unavailable");
+        assert_eq!(
+            unavailable.domain_code(),
+            Some(DomainCode::ProviderUnavailable)
+        );
+        assert!(
+            unavailable
+                .message
+                .contains("credential 'keys' unavailable"),
+            "{}",
+            unavailable.message
+        );
     }
 
     #[tokio::test]
@@ -3171,6 +3597,8 @@ mod tests {
                     role_name: "Developer".into(),
                     identity_type: Default::default(),
                     allowed_roles: Vec::new(),
+                    remote: false,
+                    callback_port: None,
                 }),
             );
         }
@@ -4081,6 +4509,8 @@ mod tests {
                 role_name: "Developer".into(),
                 identity_type: Default::default(),
                 allowed_roles: Vec::new(),
+                remote: false,
+                callback_port: None,
             }),
         );
         let key = credsd_core::encryption::generate_key().unwrap();
@@ -4599,6 +5029,8 @@ mod tests {
                     role_name: "Developer".into(),
                     identity_type: credsd_core::config::IdentityType::Human,
                     allowed_roles: Vec::new(),
+                    remote: false,
+                    callback_port: None,
                 }),
             )
             .expect("seed credential entry");
@@ -4690,6 +5122,8 @@ mod tests {
                     role_name: "Developer".into(),
                     identity_type: Default::default(),
                     allowed_roles: Vec::new(),
+                    remote: false,
+                    callback_port: None,
                 }),
             )
             .expect("seed credential entry");
@@ -5362,14 +5796,17 @@ mod tests {
                 role_name: "Developer".into(),
                 identity_type: credsd_core::config::IdentityType::Human,
                 allowed_roles: Vec::new(),
+                remote: false,
+                callback_port: None,
             }),
         )
         .expect("seed credential entry");
     }
 
     thread_local! {
-        /// The SSO portal a logout on this thread calls; `None` keeps the regional endpoint.
-        pub(super) static SSO_ENDPOINT: std::cell::RefCell<Option<String>> =
+        /// The SSO portal and OIDC endpoint a logout or login on this thread calls; `None` keeps
+        /// the regional endpoints.
+        pub(crate) static SSO_ENDPOINT: std::cell::RefCell<Option<String>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -5628,6 +6065,140 @@ mod tests {
         session
     }
 
+    /// Run `credential/login` for `work` on this thread, returning its outcome and every progress
+    /// notification it sent.
+    async fn login_work(daemon: &Daemon) -> (Result<Value, RpcError>, usize) {
+        let request = Request::with_params(
+            Id::from(1),
+            credsd_core::rpc::METHOD_CREDENTIAL_LOGIN,
+            &credsd_core::rpc::ProfileLoginParams {
+                credential: "work".into(),
+                request_id: None,
+            },
+        )
+        .expect("object params");
+        let (notif_tx, mut notifs) = tokio::sync::mpsc::channel(8);
+        let outcome = crate::server::bootstrap::handle_profile_login(
+            &request,
+            &peer(authorized()),
+            daemon,
+            notif_tx,
+            Arc::new(std::sync::Mutex::new(None)),
+        )
+        .await;
+        let sent = std::iter::from_fn(|| notifs.try_recv().ok()).count();
+        (outcome, sent)
+    }
+
+    /// `aws-idc-sso-sign-in` 1.3: an entry edited by hand to hold both `remote` and
+    /// `callback_port` fails a login as a config error naming both keys, before any flow runs.
+    #[tokio::test]
+    async fn a_login_over_both_flow_settings_is_a_config_error() {
+        with_logout_fixture(|daemon, _log| async move {
+            credsd_core::config::credentials::upsert_credential_at(
+                &caller_credentials_path(TEST_UID),
+                "work",
+                &CredentialSource::AwsIdcSso(SsoConfig {
+                    start_url: "https://example.awsapps.com/start".into(),
+                    sso_region: "us-east-1".into(),
+                    account_id: "111111111111".into(),
+                    role_name: "Developer".into(),
+                    identity_type: credsd_core::config::IdentityType::Human,
+                    allowed_roles: Vec::new(),
+                    remote: true,
+                    callback_port: Some(8400),
+                }),
+            )
+            .expect("seed credential entry");
+            pin_on_disk(&daemon);
+            let mut server = mockito::Server::new_async().await;
+            let anything = server
+                .mock("POST", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            SSO_ENDPOINT.with(|url| *url.borrow_mut() = Some(server.url()));
+            let (outcome, sent) = login_work(&daemon).await;
+            SSO_ENDPOINT.with(|url| *url.borrow_mut() = None);
+
+            let refused = outcome.expect_err("both settings cannot run");
+            assert_eq!(refused.domain_code(), Some(DomainCode::ConfigInvalid));
+            assert!(refused.message.contains("remote"), "{}", refused.message);
+            assert!(
+                refused.message.contains("callback_port"),
+                "{}",
+                refused.message
+            );
+            assert_eq!(sent, 0, "no flow started");
+            anything.assert_async().await;
+        })
+        .await;
+    }
+
+    /// `aws-idc-sso-sign-in` 5.5: a refresh that fails transiently fails the login with that error,
+    /// and no interactive sign-in starts: nothing is registered and nothing is shown.
+    #[tokio::test]
+    async fn a_transient_refresh_failure_fails_the_login_without_a_sign_in() {
+        with_logout_fixture(|daemon, _log| async move {
+            let expired = serde_json::to_vec(&credsd_core::providers::sso::CachedSsoToken {
+                access_token: "at".into(),
+                expires_at: "2000-01-01T00:00:00Z".into(),
+                refresh_token: Some("rt".into()),
+                client_id: "client".into(),
+                client_secret: "secret".into(),
+                start_url: "https://example.awsapps.com/start".into(),
+                region: "us-east-1".into(),
+                client_secret_expires_at: None,
+            })
+            .unwrap();
+            seal_sso_session(&daemon, &expired);
+            let mut server = mockito::Server::new_async().await;
+            let refresh = server
+                .mock("POST", "/token")
+                // Not a spent sign-in, so transient under 5.3, and not one the SDK retries, so
+                // the answer arrives inside the login's (test-shortened) hold.
+                .with_status(400)
+                .with_header("x-amzn-errortype", "AccessDeniedException")
+                .with_body(r#"{"message":"try later"}"#)
+                .expect(1)
+                .create_async()
+                .await;
+            let register = server
+                .mock("POST", "/client/register")
+                .expect(0)
+                .create_async()
+                .await;
+            // Called below the lock: the test-shortened hold is shorter than an SDK round trip,
+            // and the lock is not what this case is about.
+            let (_, credentials) =
+                credsd_core::config::DaemonConfig::load_from(&platform::caller_root(TEST_UID))
+                    .expect("load caller config");
+            let Some(CredentialSource::AwsIdcSso(sso)) = credentials.get("work") else {
+                panic!("work is an aws-idc-sso credential");
+            };
+            let (notif_tx, mut notifs) = tokio::sync::mpsc::channel(8);
+            SSO_ENDPOINT.with(|url| *url.borrow_mut() = Some(server.url()));
+            let outcome = crate::server::bootstrap::login_sso(
+                TEST_UID,
+                "work",
+                sso,
+                &daemon,
+                notif_tx,
+                Arc::new(std::sync::Mutex::new(None)),
+            )
+            .await;
+            SSO_ENDPOINT.with(|url| *url.borrow_mut() = None);
+            let sent = std::iter::from_fn(|| notifs.try_recv().ok()).count();
+
+            let failed = outcome.expect_err("a transient refresh failure fails the login");
+            assert_eq!(failed.domain_code(), Some(DomainCode::ProviderUnavailable));
+            assert_eq!(sent, 0, "no sign-in was offered");
+            refresh.assert_async().await;
+            register.assert_async().await;
+        })
+        .await;
+    }
+
     fn sso_session(token: &str) -> Vec<u8> {
         serde_json::to_vec(&credsd_core::providers::sso::CachedSsoToken {
             access_token: token.into(),
@@ -5637,8 +6208,477 @@ mod tests {
             client_secret: "secret".into(),
             start_url: "https://example.awsapps.com/start".into(),
             region: "us-east-1".into(),
+            client_secret_expires_at: None,
         })
         .unwrap()
+    }
+
+    fn accounts_request(credential: &str) -> Request {
+        Request::with_params(
+            Id::from(1),
+            METHOD_CREDENTIAL_ACCOUNTS,
+            &AccountsParams {
+                credential: credential.into(),
+                request_id: None,
+            },
+        )
+        .expect("object params")
+    }
+
+    fn roles_request(credential: &str, account_id: &str) -> Request {
+        Request::with_params(
+            Id::from(1),
+            METHOD_CREDENTIAL_ROLES,
+            &RolesParams {
+                credential: credential.into(),
+                account_id: account_id.into(),
+                request_id: None,
+            },
+        )
+        .expect("object params")
+    }
+
+    /// Seed `work` as an `aws-idc-sso` credential storing `111111111111`/`Developer` and allowing
+    /// `allowed` besides it, holding a sealed access token that has hours left.
+    fn seed_sso_credential_allowing(daemon: &Daemon, allowed: &[(&str, &str)]) {
+        credsd_core::config::credentials::upsert_credential_at(
+            &caller_credentials_path(TEST_UID),
+            "work",
+            &CredentialSource::AwsIdcSso(SsoConfig {
+                start_url: "https://example.awsapps.com/start".into(),
+                sso_region: "us-east-1".into(),
+                account_id: "111111111111".into(),
+                role_name: "Developer".into(),
+                identity_type: credsd_core::config::IdentityType::Human,
+                allowed_roles: allowed
+                    .iter()
+                    .map(|(account_id, role_name)| role_pair(account_id, role_name))
+                    .collect(),
+                remote: false,
+                callback_port: None,
+            }),
+        )
+        .expect("seed credential entry");
+        let session = platform::caller_root(TEST_UID)
+            .join("credentials")
+            .join("work")
+            .join("sso_token.enc");
+        daemon
+            .encryption
+            .seal_to_file(&session, &sso_session("access-token"))
+            .expect("seal session");
+        pin_on_disk(daemon);
+    }
+
+    /// Dispatch `request` against a mock Identity Center portal that answers `path`, and only
+    /// `path`, bearing the sealed access token, with `status` and `body`. Any other portal call
+    /// the listing makes goes unmatched and fails it, which is how `credential/accounts` is held
+    /// to its one `ListAccounts` (Requirement 17 AC 13).
+    async fn listed_at_portal(
+        daemon: &Daemon,
+        request: &Request,
+        path: &str,
+        status: usize,
+        body: &str,
+        code: Option<&str>,
+    ) -> Response<Value> {
+        let mut server = mockito::Server::new_async().await;
+        let mut mock = server
+            // Anchored at the path, so an account id or a page token in the query still matches.
+            .mock("GET", mockito::Matcher::Regex(format!("^{path}")))
+            .match_header("x-amz-sso_bearer_token", "access-token")
+            .with_status(status)
+            .with_header("content-type", "application/json")
+            .with_body(body);
+        if let Some(code) = code {
+            mock = mock.with_header("x-amzn-errortype", code);
+        }
+        let listed = mock.expect_at_least(1).create_async().await;
+        SSO_ENDPOINT.with(|url| *url.borrow_mut() = Some(server.url()));
+        let response = dispatch(request, Carrier::Uds, &peer(authorized()), daemon).await;
+        SSO_ENDPOINT.with(|url| *url.borrow_mut() = None);
+        // Not `assert_async`: when the listing fails before it reaches the portal, that reports
+        // only "received 0" and drops the answer that says why.
+        assert!(
+            listed.matched_async().await,
+            "{path} was never called; the listing answered {:?}",
+            response.outcome
+        );
+        response
+    }
+
+    /// The portal paths of `ListAccounts` and `ListAccountRoles`.
+    const ACCOUNTS_PATH: &str = "/assignment/accounts";
+    const ROLES_PATH: &str = "/assignment/roles";
+
+    fn listed_value(response: &Response<Value>) -> &Value {
+        match &response.outcome {
+            Outcome::Result(value) => value,
+            Outcome::Error(e) => panic!("the listing must succeed: {e:?}"),
+        }
+    }
+
+    /// Requirement 17 AC 13: each listing names what the sign-in holds, and marks each entry with
+    /// whether the credential's own stored pair or `allowed_roles` would serve it. An account is
+    /// servable when either names the account, read off the `ListAccounts` page alone.
+    #[tokio::test]
+    async fn the_listings_mark_what_the_credential_would_serve() {
+        with_logout_fixture(|daemon, _log| async move {
+            seed_sso_credential_allowing(&daemon, &[("333333333333", "Ops")]);
+
+            let accounts = listed_at_portal(
+                &daemon,
+                &accounts_request("work"),
+                ACCOUNTS_PATH,
+                200,
+                r#"{"accountList":[
+                    {"accountId":"111111111111","accountName":"Stored","emailAddress":"a@x.test"},
+                    {"accountId":"222222222222","accountName":"Other","emailAddress":"b@x.test"},
+                    {"accountId":"333333333333","accountName":"Allowed","emailAddress":"c@x.test"}
+                ]}"#,
+                None,
+            )
+            .await;
+            let listed = listed_value(&accounts);
+            assert_eq!(listed["credential"], "work");
+            let entries: Vec<(&str, bool)> = listed["accounts"]
+                .as_array()
+                .expect("accounts is an array")
+                .iter()
+                .map(|a| {
+                    (
+                        a["id"].as_str().expect("an id"),
+                        a["servable"].as_bool().expect("a servable flag"),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                entries,
+                vec![
+                    ("111111111111", true),
+                    ("222222222222", false),
+                    ("333333333333", true),
+                ],
+                "{listed}"
+            );
+            assert_eq!(listed["accounts"][0]["name"], "Stored", "{listed}");
+            assert_eq!(listed["accounts"][0]["email"], "a@x.test", "{listed}");
+
+            for (account_id, expected) in [
+                ("111111111111", vec![("Developer", true), ("Admin", false)]),
+                ("333333333333", vec![("Ops", true), ("Developer", false)]),
+            ] {
+                let body = format!(
+                    r#"{{"roleList":[{{"accountId":"{account_id}","roleName":"{}"}},
+                        {{"accountId":"{account_id}","roleName":"{}"}}]}}"#,
+                    expected[0].0, expected[1].0
+                );
+                let roles = listed_at_portal(
+                    &daemon,
+                    &roles_request("work", account_id),
+                    ROLES_PATH,
+                    200,
+                    &body,
+                    None,
+                )
+                .await;
+                let listed = listed_value(&roles);
+                assert_eq!(listed["account_id"], account_id, "{listed}");
+                let entries: Vec<(&str, bool)> = listed["roles"]
+                    .as_array()
+                    .expect("roles is an array")
+                    .iter()
+                    .map(|r| {
+                        (
+                            r["name"].as_str().expect("a name"),
+                            r["servable"].as_bool().expect("a servable flag"),
+                        )
+                    })
+                    .collect();
+                assert_eq!(entries, expected, "{listed}");
+            }
+        })
+        .await;
+    }
+
+    /// AC 13: each listing is audited with the credential and how many entries it served, which is
+    /// what distinguishes a client orienting itself from one walking an instance.
+    #[tokio::test]
+    async fn a_listing_is_audited_with_its_credential_and_entry_count() {
+        with_logout_fixture(|daemon, log| async move {
+            seed_sso_credential_allowing(&daemon, &[]);
+            let accounts = listed_at_portal(
+                &daemon,
+                &accounts_request("work"),
+                ACCOUNTS_PATH,
+                200,
+                r#"{"accountList":[
+                    {"accountId":"111111111111","accountName":"Stored","emailAddress":"a@x.test"},
+                    {"accountId":"222222222222","accountName":"Other","emailAddress":"b@x.test"}
+                ]}"#,
+                None,
+            )
+            .await;
+            listed_value(&accounts);
+            let text = log.text();
+            assert!(
+                text.contains("credential.accounts_listed")
+                    && text.contains("credential=work")
+                    && text.contains("entries=2"),
+                "{text}"
+            );
+        })
+        .await;
+    }
+
+    /// AC 14: a listing of a credential the caller cannot reach misses before its source is read,
+    /// so the miss never discloses that source; one whose source has no accounts to list is
+    /// refused as `ROLE_SELECTION_UNSUPPORTED` after that same check.
+    #[tokio::test]
+    async fn a_listing_misses_before_it_reads_a_source_and_refuses_a_source_without_one() {
+        with_logout_fixture(|daemon, _log| async move {
+            seed_sso_credential_allowing(&daemon, &[]);
+            credsd_core::config::credentials::upsert_credential_at(
+                &caller_credentials_path(TEST_UID),
+                "static",
+                &CredentialSource::StaticSecret(credsd_core::config::StaticSecretConfig {
+                    identity_type: credsd_core::config::IdentityType::Human,
+                    env_var: None,
+                    expires_at: None,
+                    secret_source: None,
+                }),
+            )
+            .expect("seed a static credential");
+            pin_on_disk(&daemon);
+
+            for request in [
+                accounts_request("absent"),
+                roles_request("absent", "111111111111"),
+            ] {
+                let missed = dispatch(&request, Carrier::Uds, &peer(authorized()), &daemon).await;
+                assert_eq!(
+                    domain_code(&missed),
+                    Some(DomainCode::CredentialNotFound),
+                    "{missed:?}"
+                );
+            }
+            for request in [
+                accounts_request("static"),
+                roles_request("static", "111111111111"),
+            ] {
+                let refused = dispatch(&request, Carrier::Uds, &peer(authorized()), &daemon).await;
+                assert_eq!(
+                    domain_code(&refused),
+                    Some(DomainCode::RoleSelectionUnsupported),
+                    "{refused:?}"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// AC 14: Identity Center refusing the access token the listing presents is the credential's
+    /// own re-authentication, with `credential/login` for it as the remedy.
+    #[tokio::test]
+    async fn a_revoked_token_sends_a_listing_to_the_credentials_own_login() {
+        with_logout_fixture(|daemon, _log| async move {
+            seed_sso_credential_allowing(&daemon, &[]);
+            let refused = listed_at_portal(
+                &daemon,
+                &accounts_request("work"),
+                ACCOUNTS_PATH,
+                401,
+                "{}",
+                Some("UnauthorizedException"),
+            )
+            .await;
+            let Outcome::Error(e) = &refused.outcome else {
+                panic!("a revoked token must refuse the listing: {refused:?}");
+            };
+            assert_eq!(e.domain_code(), Some(DomainCode::ReauthRequired));
+            assert!(e.message.contains("work"), "{}", e.message);
+            let data = e.data.as_ref().expect("reauth carries its remediation");
+            assert_eq!(data["credential"], "work", "{data:?}");
+            assert_eq!(
+                data["remediation"], "creds login --credential work",
+                "{data:?}"
+            );
+        })
+        .await;
+    }
+
+    /// AC 14: a failure Identity Center attributes to the request carries `PROVIDER_REFUSED`, and
+    /// one it attributes to itself `PROVIDER_UNAVAILABLE`.
+    #[tokio::test]
+    async fn a_refused_listing_and_an_unavailable_instance_are_classified_apart() {
+        with_logout_fixture(|daemon, _log| async move {
+            seed_sso_credential_allowing(&daemon, &[]);
+            for (status, code, expected) in [
+                (
+                    400,
+                    Some("InvalidRequestException"),
+                    DomainCode::ProviderRefused,
+                ),
+                (503, None, DomainCode::ProviderUnavailable),
+            ] {
+                let failed = listed_at_portal(
+                    &daemon,
+                    &roles_request("work", "999999999999"),
+                    ROLES_PATH,
+                    status,
+                    "{}",
+                    code,
+                )
+                .await;
+                assert_eq!(domain_code(&failed), Some(expected), "{failed:?}");
+            }
+        })
+        .await;
+    }
+
+    /// AC 13: `account_id` is required on `credential/roles` and checked at deserialize time, so a
+    /// request presenting half a pair, or a malformed one, fails as invalid params before any
+    /// config is read — with a message naming the field and the rule, never the value.
+    #[tokio::test]
+    async fn a_roles_request_without_a_well_formed_account_id_is_invalid_params() {
+        with_logout_fixture(|daemon, _log| async move {
+            seed_sso_credential_allowing(&daemon, &[]);
+            for params in [
+                serde_json::json!({"credential": "work"}),
+                serde_json::json!({"credential": "work", "account_id": "1234"}),
+                serde_json::json!({"credential": "work", "account_id": "11111111111x"}),
+            ] {
+                let mut request = Request::new(Id::from(1), METHOD_CREDENTIAL_ROLES);
+                request.params = params.as_object().cloned();
+                let refused = dispatch(&request, Carrier::Uds, &peer(authorized()), &daemon).await;
+                let Outcome::Error(e) = &refused.outcome else {
+                    panic!("{params} must not be served: {refused:?}");
+                };
+                assert_eq!(e.code, credsd_core::rpc::CODE_INVALID_PARAMS, "{params}");
+                assert!(
+                    e.message.contains("account_id") && !e.message.contains("11111111111x"),
+                    "{}",
+                    e.message
+                );
+            }
+        })
+        .await;
+    }
+
+    /// Requirement 13 AC 2: neither listing reaches a model-facing carrier, and a carrier that
+    /// does not expose a method answers method-not-found rather than a permission error.
+    #[tokio::test]
+    async fn neither_listing_is_exposed_on_the_model_facing_carrier() {
+        let daemon = test_daemon();
+        for request in [
+            accounts_request("dev"),
+            roles_request("dev", "111111111111"),
+        ] {
+            let response = dispatch(&request, Carrier::Stdio, &peer(authorized()), &daemon).await;
+            let Outcome::Error(e) = response.outcome else {
+                panic!("a listing must not be exposed over stdio: {request:?}");
+            };
+            assert_eq!(e.code, credsd_core::rpc::CODE_METHOD_NOT_FOUND);
+            assert_eq!(e.domain_code(), None);
+        }
+    }
+
+    /// AC 14: a listing's renewal is the credential store's renewal, so it queues on the same
+    /// per-uid write lock and gives up on that renewal's wait budget instead of parking a caller
+    /// behind another writer. It is the lock that keeps it off a concurrent `credential/get`'s
+    /// rotating refresh token.
+    ///
+    /// The portal is mocked to answer, and asserted never asked: `PROVIDER_UNAVAILABLE` is also
+    /// what an unreachable Identity Center carries, so without a reachable endpoint and the
+    /// deferral's own wording this would pass on a machine that is merely offline.
+    #[tokio::test]
+    async fn a_listing_behind_a_held_write_lock_gives_up_on_the_renewal_budget() {
+        with_logout_fixture(|daemon, _log| async move {
+            seed_sso_credential_allowing(&daemon, &[]);
+            let mut server = mockito::Server::new_async().await;
+            let portal = server
+                .mock("GET", mockito::Matcher::Any)
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(r#"{"accountList":[]}"#)
+                .expect(0)
+                .create_async()
+                .await;
+            SSO_ENDPOINT.with(|url| *url.borrow_mut() = Some(server.url()));
+            let lock = daemon.bootstrap_lock(TEST_UID);
+            let held = lock.lock().await;
+            let failed = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                dispatch(
+                    &accounts_request("work"),
+                    Carrier::Uds,
+                    &peer(authorized()),
+                    &daemon,
+                ),
+            )
+            .await
+            .expect("a listing must not park on a held lock");
+            drop(held);
+            SSO_ENDPOINT.with(|url| *url.borrow_mut() = None);
+            portal.assert_async().await;
+            assert_eq!(
+                domain_code(&failed),
+                Some(DomainCode::ProviderUnavailable),
+                "{failed:?}"
+            );
+            let message = format!("{failed:?}");
+            assert!(
+                message.contains("renewal deferred")
+                    && message.contains("another write for this user is in progress"),
+                "{message}"
+            );
+        })
+        .await;
+    }
+
+    /// AC 14: a result that would not fit one protocol line is refused rather than emitted, since
+    /// a client bounds the line it reads to the same limit and would read a longer one as a decode
+    /// failure. `INTERNAL` with `data.reason` `result_too_large`: nothing the request carried is
+    /// wrong, and a retry of the same listing is no smaller.
+    #[tokio::test]
+    async fn a_listing_too_large_to_frame_is_refused_rather_than_emitted() {
+        with_logout_fixture(|daemon, _log| async move {
+            seed_sso_credential_allowing(&daemon, &[]);
+            // One page of accounts whose names alone exceed the line limit.
+            let accounts: Vec<serde_json::Value> = (0..600)
+                .map(|i| {
+                    serde_json::json!({
+                        "accountId": format!("{:012}", 100000000000u64 + i),
+                        "accountName": "n".repeat(2000),
+                        "emailAddress": "a@x.test",
+                    })
+                })
+                .collect();
+            let body = serde_json::json!({ "accountList": accounts }).to_string();
+            assert!(
+                body.len() > credsd_core::rpc::codec::MAX_LINE_LEN,
+                "{}",
+                body.len()
+            );
+
+            let refused = listed_at_portal(
+                &daemon,
+                &accounts_request("work"),
+                ACCOUNTS_PATH,
+                200,
+                &body,
+                None,
+            )
+            .await;
+
+            let Outcome::Error(e) = &refused.outcome else {
+                panic!("a result that cannot frame must be refused: {refused:?}");
+            };
+            assert_eq!(e.domain_code(), Some(DomainCode::Internal));
+            assert_eq!(e.reason(), Some("result_too_large"));
+            assert!(e.message.contains("work"), "{}", e.message);
+        })
+        .await;
     }
 
     /// A logout queued behind another writer gives up on its wait budget instead of parking, and
@@ -6206,6 +7246,8 @@ mod tests {
                     role_name: "Developer".into(),
                     identity_type: Default::default(),
                     allowed_roles: Vec::new(),
+                    remote: false,
+                    callback_port: None,
                 }),
             );
             sources.insert(
@@ -6222,7 +7264,7 @@ mod tests {
                 Arc::new(tokio::sync::Mutex::new(())),
                 crate::credential_store::records_verified(),
             )
-            .with_sts_endpoint(sts.to_owned());
+            .with_sts_endpoint(Some(sts.to_owned()));
             store.inject_for_test(TEST_UID, "agent-ro", session_creds());
             store.inject_for_test(
                 TEST_UID,

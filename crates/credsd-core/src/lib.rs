@@ -24,4 +24,5 @@ pub mod providers;
 pub mod rpc;
 pub mod storage;
 pub mod tags;
+pub mod user_agent;
 pub mod wire;

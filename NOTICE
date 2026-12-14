@@ -8,5 +8,10 @@ This product includes software developed by Amazon.com, Inc. or its affiliates:
   file beside this one. Being a path dependency rather than a registry crate, it is
   not listed in THIRD-PARTY-LICENSES.md.
 
+  The OAuth loopback sign-in page, vendored verbatim at
+  crates/credsd-core/src/providers/oauth/login.html from the AWS CLI v2
+  (https://raw.githubusercontent.com/aws/aws-cli/87e5db245af9e7dae8b2bb48e33eff583a1066f0/awscli/customizations/sso/index.html).
+  Apache-2.0, same copyright holder as credsd, under the LICENSE file beside this one.
+
 Third-party dependency licences are listed in THIRD-PARTY-LICENSES.md, generated
 from the dependency graph by `cargo about`.

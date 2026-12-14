@@ -210,6 +210,7 @@ impl RolesAnywhereProvider {
             session_duration: self.config.duration_seconds,
             role_session_name: self.config.role_session_name.clone(),
             endpoint_url: self.config.endpoint_url.clone(),
+            user_agent: crate::user_agent::token(),
         }
     }
 
@@ -339,6 +340,25 @@ mod tests {
         );
         assert_eq!(identity.certificate_der(), cert_der.as_slice());
         assert!(identity.certificate_chain_der().is_empty());
+    }
+
+    /// Roles Anywhere signs and sends its own request rather than going through an AWS SDK
+    /// client, so the marker reaches it as the bare token through `SignRequestInput`.
+    #[test]
+    fn the_sign_input_carries_the_bare_token() {
+        let dir = tempdir().unwrap();
+        crate::user_agent::init_for_tests();
+        let expected = crate::user_agent::token().expect("the marker initialises");
+        let input = RolesAnywhereProvider::new(
+            "work".into(),
+            config(),
+            service(),
+            dir.path().to_path_buf(),
+        )
+        .sign_input();
+        assert_eq!(input.user_agent.as_deref(), Some(expected.as_str()));
+        assert!(expected.starts_with("credsd/"), "got {expected}");
+        assert!(!expected.contains("lib/"), "got {expected}");
     }
 
     /// A missing `ra_key.enc` (nothing bootstrapped) surfaces as a provider error naming the

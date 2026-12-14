@@ -185,7 +185,9 @@ presence is a control.
 - Recording which tool created a credential (gap 6). A credential another tool created under the
   same provider source is reachable ungated by a re-sign-in as its recorded Principal, which needs
   that account's own authority; changing the Principal stays gated either way.
-- Identity for providers other than `aws-login` (SSO is separate work).
+- Identity for providers other than `aws-login`: `aws-identity-replace` applies Requirements 1, 2,
+  3 and 5 to `aws-iam-user` and `aws-roles-anywhere`, except Requirement 1.2: there a failed lookup
+  stores the credential with no Identity_Record rather than failing.
 - Deciding how a client presents an identity or a challenge. The API carries the fields; `creds`
   and any other client word them as they see fit.
 - Returning what was written from every other provider's bootstrap. Requirement 1.5 covers

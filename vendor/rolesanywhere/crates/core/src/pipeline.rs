@@ -49,6 +49,7 @@ pub struct SignRequestInput {
     pub role_session_name: Option<String>,
     pub cert_chain_path: Option<String>,
     pub endpoint_url: Option<String>,
+    pub user_agent: Option<String>,
 }
 
 #[derive(Debug)]
@@ -416,6 +417,12 @@ pub fn sign_request_with_identity(
     // 18. Add the Authorization header to the headers list
     headers.push(("Authorization".to_string(), authorization));
 
+    // 19. User-Agent is excluded from the signature (see `create_canonical_headers`), so it is
+    //     added after signing rather than before.
+    if let Some(user_agent) = &input.user_agent {
+        headers.push(("User-Agent".to_string(), user_agent.clone()));
+    }
+
     Ok(SignedRequest {
         headers,
         body,
@@ -596,6 +603,7 @@ mod tests {
             role_session_name: None,
             cert_chain_path: None,
             endpoint_url: None,
+            user_agent: None,
         }
     }
 
@@ -821,6 +829,51 @@ mod tests {
             auth.1.contains("amz-sdk-invocation-id;amz-sdk-request"),
             "SignedHeaders should include the SDK headers, got: {}",
             auth.1
+        );
+    }
+
+    #[test]
+    fn test_sign_request_sets_a_supplied_user_agent_outside_the_signature() {
+        let input = SignRequestInput {
+            cert_path: "../../tst/certs/rsa-2048-cert.pem".to_string(),
+            key_path: "../../tst/certs/rsa-2048-key.pem".to_string(),
+            trust_anchor_arn: "arn:aws:rolesanywhere:us-east-1:123456789012:trust-anchor/abc-123"
+                .to_string(),
+            profile_arn: "arn:aws:rolesanywhere:us-east-1:123456789012:profile/def-456".to_string(),
+            role_arn: "arn:aws:iam::123456789012:role/MyRole".to_string(),
+            user_agent: Some("caller/1.2.3".to_string()),
+            ..minimal_input()
+        };
+
+        let signed = sign_request(&input).expect("sign_request should succeed");
+
+        let ua = signed
+            .headers
+            .iter()
+            .find(|(k, _)| k == "User-Agent")
+            .expect("User-Agent header should be present when one is supplied");
+        assert_eq!(ua.1, "caller/1.2.3");
+
+        let auth = signed
+            .headers
+            .iter()
+            .find(|(k, _)| k == "Authorization")
+            .unwrap();
+        assert!(
+            !auth.1.to_lowercase().contains("user-agent"),
+            "User-Agent must stay out of SignedHeaders, got: {}",
+            auth.1
+        );
+
+        let unmarked = sign_request(&SignRequestInput {
+            user_agent: None,
+            ..input
+        })
+        .expect("sign_request should succeed");
+        assert!(
+            !unmarked.headers.iter().any(|(k, _)| k == "User-Agent"),
+            "no User-Agent header when none is supplied, got: {:?}",
+            unmarked.headers
         );
     }
 

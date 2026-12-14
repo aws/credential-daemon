@@ -24,7 +24,10 @@ defined in Requirement 5.
 ### Requirement 1: One prefix per rendered error
 
 1.1. A category variant (`Config`, `Storage`, `Encryption`, `Provider`,
-     `ReauthRequired`, `Io`, `Json`) SHALL render as `<category>: <message>`.
+     `ProviderRefused`, `ReauthRequired`, `Io`, `Json`) SHALL render as
+     `<category>: <message>`. `Provider` and `ProviderRefused` share the one
+     `provider error` category: they differ in whether a retry can clear the
+     failure, which the wire code carries, not the prose.
      Every other `DaemonError` variant SHALL render a fixed phrase over its own
      fields, and no field of any variant SHALL hold another error's rendered
      text:

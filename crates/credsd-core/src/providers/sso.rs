@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use aws_sdk_sso::error::ProvideErrorMetadata;
 use aws_sdk_sso::Client as SsoClient;
 use aws_sdk_ssooidc::operation::create_token::CreateTokenError;
+use aws_sdk_ssooidc::operation::register_client::RegisterClientError;
 use aws_sdk_ssooidc::Client as OidcClient;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,8 @@ use crate::credentials::{CredentialData, Credentials};
 use crate::encryption::EncryptionService;
 use crate::error::{DaemonError, Result};
 use crate::providers::aws_login::{caller_arn, parse_caller_arn, Identity};
+use crate::providers::oauth::callback::{self, CallbackServer, CALLBACK_TIMEOUT};
+use crate::providers::oauth::{pkce, urlencode, PendingLogin};
 use crate::providers::{sdk_failure, CredentialProvider, ReauthInput, Renewed, Renewer};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -35,6 +38,77 @@ pub struct CachedSsoToken {
     pub start_url: String,
     #[zeroize(skip)]
     pub region: String,
+    /// When the Registration behind this sign-in expires, in epoch seconds. `None` is unknown: a
+    /// token sealed before the field existed, or a Registration that reported no expiry
+    /// (`aws-idc-sso-sign-in` Requirement 5.4).
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_expires_at: Option<i64>,
+}
+
+/// The redirect path the authorization-code listener serves. Registered with no port: Identity
+/// Center matches a loopback redirect on any port (RFC 8252 section 7.3), as the AWS CLI relies on.
+const REDIRECT_PATH: &str = "/oauth/callback";
+const REGISTERED_REDIRECT_URI: &str = "http://127.0.0.1/oauth/callback";
+const SCOPE: &str = "sso:account:access";
+/// The step bound both flows' waits share (`aws-idc-sso-sign-in` Requirements 2.6 and 3.3). The
+/// redirect wait takes it as the listener's own `CALLBACK_TIMEOUT`, which is the same five minutes.
+const STEP_BOUND: Duration = CALLBACK_TIMEOUT;
+
+/// Why an interactive sign-in failed, where the client is told something more specific than the
+/// message.
+#[derive(Debug)]
+pub enum SignInFailure {
+    /// Identity Center refused the authorization-code Registration itself (Requirement 1.7). Carries
+    /// Identity Center's reason.
+    AuthCodeRefused(String),
+    /// No redirect arrived within the step bound (Requirement 2.6).
+    RedirectTimeout,
+    Failed(DaemonError),
+}
+
+impl From<DaemonError> for SignInFailure {
+    fn from(e: DaemonError) -> Self {
+        Self::Failed(e)
+    }
+}
+
+/// The public OIDC client one sign-in registers. The secret only proves someone called
+/// `RegisterClient`, but it is still sealed and never logged.
+struct Registration {
+    client_id: String,
+    client_secret: Zeroizing<String>,
+    expires_at: Option<i64>,
+}
+
+/// Which grant a Registration asks for. `Legacy` names none, for instances that predate grant
+/// types (Requirement 3.1).
+#[derive(Clone, Copy)]
+enum RegistrationShape {
+    AuthCode,
+    DeviceCode,
+    Legacy,
+}
+
+/// A `RegisterClient` that failed. `refused` is the glossary's Refused_Registration: Identity
+/// Center answered and rejected the request itself, rather than not being reached or not answering.
+struct RegistrationFailed {
+    refused: bool,
+    error: DaemonError,
+}
+
+/// An authorization-code sign-in waiting for its redirect. Holds the PKCE verifier and the
+/// Registration's secret, so only [`authorize_url`](Self::authorize_url) may leave the daemon, and
+/// even that is not logged: its `state` admits a code to the listener (Requirement 2.4).
+pub struct PendingSsoSignIn {
+    login: PendingLogin,
+    registration: Registration,
+}
+
+impl PendingSsoSignIn {
+    pub fn authorize_url(&self) -> &str {
+        self.login.authorize_url()
+    }
 }
 
 /// How [`SsoProvider::logout`] left a sign-in unable to act at SSO.
@@ -60,6 +134,10 @@ pub struct LogoutFailed {
 enum RefreshOutcome {
     Refreshed(CachedSsoToken),
     Reauth,
+    /// Identity Center refused the sealed Registration (`InvalidClientException`). Re-auth for
+    /// unattended refresh, but a failure to end the sign-in for logout, since the access token's
+    /// state at SSO is then unknown (`aws-idc-sso-sign-in` Requirement 6.1).
+    ClientRejected,
 }
 
 /// Result of [`SsoProvider::start_auth`]: the device-code details needed to either show
@@ -67,26 +145,29 @@ enum RefreshOutcome {
 ///
 /// Contains `client_secret` and `device_code` — sensitive OIDC material. Debug redacts both.
 pub struct AuthStart {
-    pub client_id: String,
-    pub client_secret: String,
+    registration: Registration,
     pub device_code: String,
-    /// The complete verification URI (with embedded user code when available).
+    /// The bare verification URI, or the complete one when Identity Center returns only that.
     pub verification_uri: String,
     /// The short user code to enter at the verification page.
     pub user_code: String,
     /// Recommended polling interval in seconds.
     pub interval: u64,
+    /// How long the device code is valid; the poll stops at this or the step bound, whichever is
+    /// first (Requirement 3.3).
+    pub expires_in: Duration,
 }
 
 impl fmt::Debug for AuthStart {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthStart")
-            .field("client_id", &self.client_id)
+            .field("client_id", &self.registration.client_id)
             .field("client_secret", &"<redacted>")
             .field("device_code", &"<redacted>")
             .field("verification_uri", &self.verification_uri)
             .field("user_code", &self.user_code)
             .field("interval", &self.interval)
+            .field("expires_in", &self.expires_in)
             .finish()
     }
 }
@@ -153,6 +234,9 @@ impl SsoProvider {
                     .read_timeout(Duration::from_secs(30))
                     .build(),
             );
+        if let Some(md) = crate::user_agent::framework_metadata() {
+            config.push_framework_metadata(md);
+        }
         config.set_endpoint_url(self.endpoint.clone());
         OidcClient::from_conf(config.build())
     }
@@ -169,120 +253,233 @@ impl SsoProvider {
                     .read_timeout(Duration::from_secs(30))
                     .build(),
             );
+        if let Some(md) = crate::user_agent::framework_metadata() {
+            config.push_framework_metadata(md);
+        }
         config.set_endpoint_url(self.endpoint.clone());
         SsoClient::from_conf(config.build())
     }
 
-    async fn try_new_style_flow(
+    /// Register this sign-in's public client (`aws-idc-sso-sign-in` Requirements 2.1 and 3.1).
+    async fn register(
         &self,
         oidc: &OidcClient,
-    ) -> Result<(
-        String,
-        String,
-        aws_sdk_ssooidc::operation::start_device_authorization::StartDeviceAuthorizationOutput,
-    )> {
-        let reg = oidc
+        shape: RegistrationShape,
+    ) -> std::result::Result<Registration, RegistrationFailed> {
+        let mut request = oidc
             .register_client()
             .client_name("credsd")
-            .client_type("public")
-            .scopes("sso:account:access")
-            .grant_types("urn:ietf:params:oauth:grant-type:device_code")
-            .grant_types("refresh_token")
-            .issuer_url(&self.config.start_url)
-            .send()
-            .await
-            .map_err(|e| {
-                DaemonError::provider(
-                    e.as_service_error()
-                        .and_then(|se| se.message())
-                        .unwrap_or("register_client failed"),
+            .client_type("public");
+        request = match shape {
+            RegistrationShape::AuthCode => request
+                .grant_types("authorization_code")
+                .grant_types("refresh_token")
+                .redirect_uris(REGISTERED_REDIRECT_URI)
+                .scopes(SCOPE)
+                .issuer_url(&self.config.start_url),
+            RegistrationShape::DeviceCode => request
+                .grant_types("urn:ietf:params:oauth:grant-type:device_code")
+                .grant_types("refresh_token")
+                .scopes(SCOPE)
+                .issuer_url(&self.config.start_url),
+            RegistrationShape::Legacy => request,
+        };
+        let reg = request.send().await.map_err(|e| {
+            let refused = matches!(
+                e.as_service_error(),
+                Some(
+                    RegisterClientError::InvalidClientMetadataException(_)
+                        | RegisterClientError::InvalidRedirectUriException(_)
+                        | RegisterClientError::InvalidRequestException(_)
+                        | RegisterClientError::InvalidScopeException(_)
+                        | RegisterClientError::UnsupportedGrantTypeException(_)
                 )
-            })?;
-
-        let client_id = reg.client_id().unwrap_or_default().to_string();
-        let client_secret = reg.client_secret().unwrap_or_default().to_string();
-
-        let auth = oidc
-            .start_device_authorization()
-            .client_id(&client_id)
-            .client_secret(&client_secret)
-            .start_url(&self.config.start_url)
-            .send()
-            .await
-            .map_err(|e| {
-                DaemonError::provider(
-                    e.as_service_error()
-                        .and_then(|se| se.message())
-                        .unwrap_or("start_device_authorization failed"),
-                )
-            })?;
-
-        Ok((client_id, client_secret, auth))
+            );
+            RegistrationFailed {
+                refused,
+                error: sdk_failure("register_client", e),
+            }
+        })?;
+        Ok(Registration {
+            client_id: reg.client_id().unwrap_or_default().to_string(),
+            client_secret: Zeroizing::new(reg.client_secret().unwrap_or_default().to_string()),
+            // The SDK reports a missing expiry as zero.
+            expires_at: Some(reg.client_secret_expires_at()).filter(|at| *at > 0),
+        })
     }
 
-    async fn try_legacy_flow(
+    /// The scheme and host the SDK resolves for this credential's OIDC calls, including the test
+    /// override. The SDK has no authorize operation, so `/authorize` hangs off this
+    /// (Requirement 2.3).
+    async fn oidc_origin(&self) -> Result<String> {
+        use aws_sdk_ssooidc::config::endpoint::{DefaultResolver, Params, ResolveEndpoint};
+        let params = Params::builder()
+            .region(self.config.sso_region.clone())
+            .set_endpoint(self.endpoint.clone())
+            .build()
+            .map_err(|e| DaemonError::provider(format!("OIDC endpoint: {e}")))?;
+        let endpoint = DefaultResolver::new()
+            .resolve_endpoint(&params)
+            .await
+            .map_err(|e| DaemonError::provider(format!("OIDC endpoint: {e}")))?;
+        let url = reqwest::Url::parse(endpoint.url())
+            .map_err(|e| DaemonError::provider(format!("OIDC endpoint: {e}")))?;
+        Ok(url.origin().ascii_serialization())
+    }
+
+    /// Start an authorization-code sign-in: bind the listener, register, and build the URL the
+    /// user opens. Nothing is sealed until [`finish_auth_code`](Self::finish_auth_code).
+    pub async fn begin_auth_code(&self) -> std::result::Result<PendingSsoSignIn, SignInFailure> {
+        // Bound before the URL is built, since the URL names the port (Requirement 2.2).
+        let server = match self.config.callback_port {
+            Some(port) => CallbackServer::bind_port(port)?,
+            None => CallbackServer::bind()?,
+        };
+        let redirect_uri = server.redirect_uri(REDIRECT_PATH);
+        let registration = self
+            .register(&self.create_oidc_client(), RegistrationShape::AuthCode)
+            .await
+            .map_err(|f| {
+                if f.refused {
+                    SignInFailure::AuthCodeRefused(f.error.detail())
+                } else {
+                    SignInFailure::Failed(f.error)
+                }
+            })?;
+        let pkce = pkce::Pkce::generate()?;
+        let state = Zeroizing::new(pkce::random_token(32)?);
+        // `scopes`, plural, is Identity Center's name for the parameter, not RFC 6749's `scope`.
+        let authorize_url = format!(
+            "{}/authorize?response_type=code&client_id={}&redirect_uri={}&state={}\
+             &code_challenge_method=S256&code_challenge={}&scopes={}",
+            self.oidc_origin().await?,
+            urlencode(&registration.client_id),
+            urlencode(&redirect_uri),
+            urlencode(&state),
+            urlencode(&pkce.challenge),
+            urlencode(SCOPE),
+        );
+        info!(client_id = %escape_log(&registration.client_id), "authorization-code sign-in started");
+        Ok(PendingSsoSignIn {
+            login: PendingLogin {
+                server,
+                pkce,
+                state,
+                dpop: None,
+                redirect_uri,
+                authorize_url,
+            },
+            registration,
+        })
+    }
+
+    /// Wait for the redirect, exchange the code, and seal the sign-in. Consumes `pending`, so the
+    /// listener closes and the verifier is dropped once one result has arrived or the wait ends
+    /// (Requirement 2.7).
+    pub async fn finish_auth_code(
         &self,
-        oidc: &OidcClient,
-    ) -> Result<(
-        String,
-        String,
-        aws_sdk_ssooidc::operation::start_device_authorization::StartDeviceAuthorizationOutput,
-    )> {
-        let reg = oidc
-            .register_client()
-            .client_name("credsd")
-            .client_type("public")
+        pending: PendingSsoSignIn,
+    ) -> std::result::Result<CachedSsoToken, SignInFailure> {
+        let PendingSsoSignIn {
+            login:
+                PendingLogin {
+                    server,
+                    pkce,
+                    state,
+                    dpop: _,
+                    redirect_uri,
+                    authorize_url: _,
+                },
+            registration,
+        } = pending;
+        // The callback server blocks on a raw socket — keep it off the async runtime.
+        let code =
+            tokio::task::spawn_blocking(move || server.wait(state.as_str(), CALLBACK_TIMEOUT))
+                .await
+                .map_err(|e| DaemonError::provider(format!("callback task failed: {e}")))?
+                .map_err(|e| {
+                    if e.detail() == callback::TIMED_OUT {
+                        SignInFailure::RedirectTimeout
+                    } else {
+                        SignInFailure::Failed(e)
+                    }
+                })?;
+        let resp = self
+            .create_oidc_client()
+            .create_token()
+            .client_id(&registration.client_id)
+            .client_secret(registration.client_secret.as_str())
+            .grant_type("authorization_code")
+            .code(code.as_str())
+            .code_verifier(&pkce.verifier)
+            .redirect_uri(&redirect_uri)
             .send()
             .await
-            .map_err(|e| {
-                DaemonError::provider(
-                    e.as_service_error()
-                        .and_then(|se| se.message())
-                        .unwrap_or("register_client failed"),
-                )
-            })?;
+            .map_err(|e| sdk_failure("create_token", e))?;
+        let cached = self.issued(
+            resp.access_token().unwrap_or_default(),
+            resp.expires_in(),
+            resp.refresh_token(),
+            registration,
+        );
+        self.persist_token(&cached)?;
+        info!(credential = %self.credential_name, "SSO authentication successful");
+        Ok(cached)
+    }
 
-        let client_id = reg.client_id().unwrap_or_default().to_string();
-        let client_secret = reg.client_secret().unwrap_or_default().to_string();
-
-        let auth = oidc
-            .start_device_authorization()
-            .client_id(&client_id)
-            .client_secret(&client_secret)
-            .start_url(&self.config.start_url)
-            .send()
-            .await
-            .map_err(|e| {
-                DaemonError::provider(
-                    e.as_service_error()
-                        .and_then(|se| se.message())
-                        .unwrap_or("start_device_authorization failed"),
-                )
-            })?;
-
-        Ok((client_id, client_secret, auth))
+    /// A sign-in as sealed: the token Identity Center issued, with the Registration that issued it.
+    fn issued(
+        &self,
+        access_token: &str,
+        expires_in: i32,
+        refresh_token: Option<&str>,
+        registration: Registration,
+    ) -> CachedSsoToken {
+        CachedSsoToken {
+            access_token: access_token.to_string(),
+            expires_at: crate::credentials::expires_in_seconds(
+                i64::from(expires_in).min(crate::credentials::MAX_EXPIRES_IN_SECS),
+            )
+            .to_rfc3339(),
+            refresh_token: refresh_token.map(str::to_string),
+            client_id: registration.client_id.clone(),
+            client_secret: registration.client_secret.to_string(),
+            start_url: self.config.start_url.clone(),
+            region: self.config.sso_region.clone(),
+            client_secret_expires_at: registration.expires_at,
+        }
     }
 
     /// Start the SSO device-authorization flow, returning the device code details without
-    /// performing any UI (no `eprintln!`, no browser open). The caller is responsible for
-    /// showing the URI/code and then calling [`complete_auth`](Self::complete_auth) to poll.
-    ///
-    /// Split from [`authenticate`](Self::authenticate) so the daemon-side bootstrap handler
-    /// can send a `notifications/progress` instead of writing to stderr.
+    /// performing any UI. The caller shows the URI and code, then calls
+    /// [`complete_auth`](Self::complete_auth) to poll.
     pub async fn start_auth(&self) -> Result<AuthStart> {
         let oidc = self.create_oidc_client();
         info!("registering OIDC client");
-        let (client_id, client_secret, auth) = match self.try_new_style_flow(&oidc).await {
-            Ok(result) => result,
-            Err(e) => {
-                info!(error = %escape_log(&e), "new-style flow failed, trying legacy registration");
-                self.try_legacy_flow(&oidc).await?
+        let registration = match self.register(&oidc, RegistrationShape::DeviceCode).await {
+            Ok(registration) => registration,
+            // Only a refusal of the request's shape earns the retry: a throttle or a network
+            // failure would leave a legacy Registration that cannot refresh (Requirement 3.1).
+            Err(f) if f.refused => {
+                info!(error = %escape_log(f.error.detail()), "device-code registration refused, trying legacy registration");
+                self.register(&oidc, RegistrationShape::Legacy)
+                    .await
+                    .map_err(|f| f.error)?
             }
+            Err(f) => return Err(f.error),
         };
-        info!(client_id = %escape_log(&client_id), "device authorization started");
+
+        let auth = oidc
+            .start_device_authorization()
+            .client_id(&registration.client_id)
+            .client_secret(registration.client_secret.as_str())
+            .start_url(&self.config.start_url)
+            .send()
+            .await
+            .map_err(|e| sdk_failure("start_device_authorization", e))?;
+        info!(client_id = %escape_log(&registration.client_id), "device authorization started");
         Ok(AuthStart {
-            client_id,
-            client_secret,
+            registration,
             device_code: auth.device_code().unwrap_or_default().to_string(),
             verification_uri: browser_uri(
                 auth.verification_uri(),
@@ -290,92 +487,68 @@ impl SsoProvider {
             ),
             user_code: auth.user_code().unwrap_or_default().to_string(),
             interval: poll_interval_secs(auth.interval()),
+            // The SDK reports a missing expiry as zero, which would end the wait before it began.
+            expires_in: u64::try_from(auth.expires_in())
+                .ok()
+                .filter(|secs| *secs > 0)
+                .map_or(STEP_BOUND, |secs| Duration::from_secs(secs).min(STEP_BOUND)),
         })
     }
 
     /// Poll for the OIDC token and persist it. Call after the user has completed the
     /// device-authorization step (opened the URI and entered the code).
     pub async fn complete_auth(&self, start: AuthStart) -> Result<CachedSsoToken> {
+        let AuthStart {
+            registration,
+            device_code,
+            interval,
+            expires_in,
+            ..
+        } = start;
         let oidc = self.create_oidc_client();
-        let token = self
-            .poll_for_token(
-                &oidc,
-                &start.client_id,
-                &start.client_secret,
-                &start.device_code,
-                start.interval,
-            )
+        let (access_token, expires, refresh_token) = self
+            .poll_for_token(&oidc, &registration, &device_code, interval, expires_in)
             .await?;
-        let cached = CachedSsoToken {
-            access_token: token.0,
-            expires_at: crate::credentials::expires_in_seconds(
-                (token.1 as i64).min(crate::credentials::MAX_EXPIRES_IN_SECS),
-            )
-            .to_rfc3339(),
-            refresh_token: token.2,
-            client_id: start.client_id,
-            client_secret: start.client_secret,
-            start_url: self.config.start_url.clone(),
-            region: self.config.sso_region.clone(),
-        };
+        let cached = self.issued(
+            &access_token,
+            expires,
+            refresh_token.as_ref().map(|t| t.as_str()),
+            registration,
+        );
         self.persist_token(&cached)?;
         info!(credential = %self.credential_name, "SSO authentication successful");
         Ok(cached)
     }
 
-    /// Full interactive authenticate: start the device flow, print the URI/code, open the
-    /// browser, then poll until the user completes sign-in. Client-side only — the daemon uses
-    /// [`start_auth`](Self::start_auth) + [`complete_auth`](Self::complete_auth) instead.
-    pub async fn authenticate(&self) -> Result<CachedSsoToken> {
-        let start = self.start_auth().await?;
-        eprintln!("\nOpening browser for SSO authentication...");
-        eprintln!(
-            "If the browser doesn't open, visit: {}",
-            crate::log::escape_log(&start.verification_uri)
-        );
-        eprintln!(
-            "Enter this code when prompted: {}\n",
-            crate::log::escape_log(&start.user_code)
-        );
-        if reqwest::Url::parse(&start.verification_uri).is_ok_and(|u| u.scheme() == "https") {
-            let _ = open::that(&start.verification_uri);
-        } else {
-            eprintln!(
-                "creds: verification URI is not HTTPS, open manually: {}",
-                crate::log::escape_log(&start.verification_uri)
-            );
-        }
-        self.complete_auth(start).await
-    }
-
     async fn poll_for_token(
         &self,
         oidc: &OidcClient,
-        client_id: &str,
-        client_secret: &str,
+        registration: &Registration,
         device_code: &str,
         interval: u64,
-    ) -> Result<(String, i32, Option<String>)> {
+        valid_for: Duration,
+    ) -> Result<(Zeroizing<String>, i32, Option<Zeroizing<String>>)> {
         // `Instant + Duration` panics on overflow. Five minutes past now cannot overflow a
         // monotonic clock in practice, so the fallback is only there to say what happens if it
         // somehow could: poll once and give up, rather than crash mid-authentication.
         let now = tokio::time::Instant::now();
-        let timeout = now.checked_add(Duration::from_secs(300)).unwrap_or(now);
-        let poll_interval = Duration::from_secs(interval.max(1));
+        let deadline = now.checked_add(valid_for).unwrap_or(now);
+        let mut poll_interval = Duration::from_secs(interval.max(1));
 
         loop {
-            if tokio::time::Instant::now() >= timeout {
-                return Err(DaemonError::provider(
-                    "SSO authentication timed out after 5 minutes",
-                ));
+            if tokio::time::Instant::now() >= deadline {
+                return Err(DaemonError::provider(format!(
+                    "SSO authentication timed out after {} seconds",
+                    valid_for.as_secs()
+                )));
             }
 
             tokio::time::sleep(poll_interval).await;
 
             let result = oidc
                 .create_token()
-                .client_id(client_id)
-                .client_secret(client_secret)
+                .client_id(&registration.client_id)
+                .client_secret(registration.client_secret.as_str())
                 .grant_type("urn:ietf:params:oauth:grant-type:device_code")
                 .device_code(device_code)
                 .send()
@@ -383,26 +556,40 @@ impl SsoProvider {
 
             match result {
                 Ok(resp) => {
-                    let access_token = resp.access_token().unwrap_or_default().to_string();
-                    let expires_in = resp.expires_in();
-                    let refresh_token = resp.refresh_token().map(|s| s.to_string());
-                    return Ok((access_token, expires_in, refresh_token));
+                    return Ok((
+                        Zeroizing::new(resp.access_token().unwrap_or_default().to_string()),
+                        resp.expires_in(),
+                        resp.refresh_token().map(|s| Zeroizing::new(s.to_string())),
+                    ));
                 }
                 Err(e) => match e.as_service_error() {
-                    Some(
-                        CreateTokenError::AuthorizationPendingException(_)
-                        | CreateTokenError::SlowDownException(_),
-                    ) => continue,
-                    _ => {
-                        let msg = e
-                            .as_service_error()
-                            .and_then(|se| se.message())
-                            .unwrap_or("token creation failed");
-                        return Err(DaemonError::provider(msg));
+                    Some(CreateTokenError::AuthorizationPendingException(_)) => continue,
+                    // RFC 8628 section 3.5: every `slow_down` adds five seconds to the interval.
+                    // Still capped at 60 seconds, as the advertised interval is (Requirement 3.3).
+                    Some(CreateTokenError::SlowDownException(_)) => {
+                        poll_interval = poll_interval
+                            .saturating_add(Duration::from_secs(5))
+                            .min(Duration::from_secs(60));
                     }
+                    _ => return Err(sdk_failure("create_token", e)),
                 },
             }
         }
+    }
+
+    /// Every account the sealed sign-in holds, as `(id, name, email)`, with the access token
+    /// renewed first exactly as an unattended renewal renews it
+    /// (`credential-retrieval-api` Requirement 17 AC 14).
+    pub async fn accounts(&self) -> Result<Vec<(String, String, String)>> {
+        let token = self.renewed_access_token().await?;
+        self.list_accounts(&token).await
+    }
+
+    /// Every role the sealed sign-in holds in `account_id`, renewed as [`accounts`](Self::accounts)
+    /// is.
+    pub async fn account_roles(&self, account_id: &str) -> Result<Vec<String>> {
+        let token = self.renewed_access_token().await?;
+        self.list_roles(&token, account_id).await
     }
 
     pub async fn list_accounts(&self, access_token: &str) -> Result<Vec<(String, String, String)>> {
@@ -415,13 +602,10 @@ impl SsoProvider {
             if let Some(ref token) = next_token {
                 req = req.next_token(token);
             }
-            let resp = req.send().await.map_err(|e| {
-                DaemonError::provider(
-                    e.as_service_error()
-                        .and_then(|se| se.message())
-                        .unwrap_or("list_accounts failed"),
-                )
-            })?;
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| token_failure("list_accounts", e))?;
 
             for acct in resp.account_list() {
                 accounts.push((
@@ -453,13 +637,10 @@ impl SsoProvider {
             if let Some(ref token) = next_token {
                 req = req.next_token(token);
             }
-            let resp = req.send().await.map_err(|e| {
-                DaemonError::provider(
-                    e.as_service_error()
-                        .and_then(|se| se.message())
-                        .unwrap_or("list_account_roles failed"),
-                )
-            })?;
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| token_failure("list_account_roles", e))?;
 
             for role in resp.role_list() {
                 roles.push(role.role_name().unwrap_or_default().to_string());
@@ -488,7 +669,7 @@ impl SsoProvider {
             .role_name(role_name)
             .send()
             .await
-            .map_err(|e| sdk_failure("get_role_credentials", e))?;
+            .map_err(|e| token_failure("get_role_credentials", e))?;
 
         let creds = resp
             .role_credentials()
@@ -544,7 +725,16 @@ impl SsoProvider {
     }
 
     async fn refresh_token(&self) -> Result<RefreshOutcome> {
-        let outcome = self.refreshed(&self.load_token()?, false).await?;
+        let cached = self.load_token()?;
+        // Identity Center refuses a refresh under an expired Registration; asking only to learn
+        // that would read as a transient failure the store retries (`aws-idc-sso-sign-in` 5.3).
+        if cached
+            .client_secret_expires_at
+            .is_some_and(|at| at <= Utc::now().timestamp())
+        {
+            return Ok(RefreshOutcome::Reauth);
+        }
+        let outcome = self.refreshed(&cached, false).await?;
         if let RefreshOutcome::Refreshed(ref token) = outcome {
             self.persist_token(token)?;
             info!(credential = %self.credential_name, "SSO token refreshed");
@@ -555,7 +745,7 @@ impl SsoProvider {
     /// `cached` with its access token refreshed, not persisted. `once` sends a single attempt
     /// with no timeouts of its own, for a caller that bounds the call itself.
     async fn refreshed(&self, cached: &CachedSsoToken, once: bool) -> Result<RefreshOutcome> {
-        // No refresh token was ever issued — the only way forward is a fresh device flow.
+        // No refresh token was ever issued — the only way forward is a fresh sign-in.
         let Some(refresh_token) = cached.refresh_token.as_deref() else {
             return Ok(RefreshOutcome::Reauth);
         };
@@ -585,19 +775,19 @@ impl SsoProvider {
         let resp = match sent {
             Ok(resp) => resp,
             // A rejected/expired grant is terminal — the refresh token is spent, so signal
-            // re-auth. Everything else (network, throttling, 5xx) is transient: surface it as
-            // `Err` so the caller retries rather than nagging the user to log in.
+            // re-auth rather than nagging the user to log in over a network blip. Every other
+            // failure surfaces as `Err`, classified by `sdk_failure` into one a retry can fix
+            // and one it cannot.
             Err(e) => {
                 return match e.as_service_error() {
                     Some(
                         CreateTokenError::InvalidGrantException(_)
                         | CreateTokenError::ExpiredTokenException(_),
                     ) => Ok(RefreshOutcome::Reauth),
-                    _ => Err(DaemonError::provider(
-                        e.as_service_error()
-                            .and_then(|se| se.message())
-                            .unwrap_or("token refresh failed"),
-                    )),
+                    Some(CreateTokenError::InvalidClientException(_)) => {
+                        Ok(RefreshOutcome::ClientRejected)
+                    }
+                    _ => Err(sdk_failure("token refresh", e)),
                 };
             }
         };
@@ -647,6 +837,12 @@ impl SsoProvider {
                     RefreshOutcome::Refreshed(next) => refreshed = next,
                     // The refresh token is spent, so nothing sealed can act at SSO.
                     RefreshOutcome::Reauth => return Ok(LogoutEnded::TokenRejected),
+                    // The access token may still be live at SSO, and nothing here can end it.
+                    RefreshOutcome::ClientRejected => {
+                        return Err(DaemonError::provider(
+                            "Identity Center refused the sign-in's client registration",
+                        ))
+                    }
                 }
                 expires_at.clone_from(&refreshed.expires_at);
                 &refreshed
@@ -716,8 +912,8 @@ impl SsoProvider {
 
 impl CredentialProvider for SsoProvider {
     // SSO renews unattended: a valid access token brokers role credentials directly, and a
-    // near-expiry one refreshes via the stored refresh-token grant. The interactive device
-    // flow (`authenticate`) is only ever driven by `bootstrap`, never by the store.
+    // near-expiry one refreshes via the stored refresh-token grant. An interactive sign-in is
+    // only ever driven by bootstrap or login, never by the store.
     fn renewer(&self) -> Option<&dyn Renewer> {
         Some(self)
     }
@@ -765,43 +961,86 @@ impl Renewer for SsoProvider {
 }
 
 impl SsoProvider {
-    async fn renew_role(&self, account_id: &str, role_name: &str) -> Result<Renewed> {
-        // No token on disk (never authed) or an unreadable one (keystore key rotated) is not
-        // a transient failure — only an interactive login recovers it. Surface it as a
-        // re-auth challenge, not `Err` (which the store would retry forever).
+    /// The sealed sign-in's access token, good for at least five more minutes: the sealed one, or
+    /// the refresh grant's replacement, which is resealed. `None` is a sign-in only an interactive
+    /// login recovers — no token on disk, an unreadable one (the keystore key rotated), or a spent
+    /// refresh token — which is not a transient failure and must not be returned as `Err`, since
+    /// the store would retry that forever.
+    ///
+    /// Shared by every caller that presents the token, so none of them can read a sign-in's state
+    /// differently from the unattended renewal (`aws-idc-sso-sign-in` Requirement 5.2).
+    async fn access_token(&self) -> Result<Option<Zeroizing<String>>> {
         let Ok(cached) = self.load_token() else {
-            return Ok(Renewed::ReauthRequired(ReauthInput::Browser));
+            return Ok(None);
         };
-
         let expires_at = DateTime::parse_from_rfc3339(&cached.expires_at)
             .map_err(|e| DaemonError::provider(format!("invalid expires_at: {}", e)))?;
-        let remaining = expires_at.signed_duration_since(Utc::now());
-
-        let mut access_token = if remaining.num_seconds() <= 300 {
-            info!(credential = %self.credential_name, "SSO token expiring, refreshing");
-            // `?` lets a transient refresh failure propagate as `Err` (retryable); only a
-            // terminal `Reauth` becomes a re-auth challenge.
-            match self.refresh_token().await? {
-                RefreshOutcome::Refreshed(refreshed) => refreshed.access_token.clone(),
-                RefreshOutcome::Reauth => {
-                    warn!(credential = %self.credential_name, "SSO refresh token spent, re-auth required");
-                    return Ok(Renewed::ReauthRequired(ReauthInput::Browser));
-                }
+        if expires_at.signed_duration_since(Utc::now()).num_seconds() > 300 {
+            return Ok(Some(Zeroizing::new(cached.access_token.clone())));
+        }
+        info!(credential = %self.credential_name, "SSO token expiring, refreshing");
+        // `?` lets a transient refresh failure propagate as `Err` (retryable); only a terminal
+        // outcome is a re-authentication.
+        match self.refresh_token().await? {
+            RefreshOutcome::Refreshed(refreshed) => {
+                Ok(Some(Zeroizing::new(refreshed.access_token.clone())))
             }
-        } else {
-            cached.access_token.clone()
-        };
-
-        let result = self
-            .get_role_credentials(&access_token, account_id, role_name)
-            .await;
-
-        // `cached` is ZeroizeOnDrop and scrubs its own secrets when it drops here;
-        // `access_token` is a bare String extracted above, so scrub it explicitly.
-        access_token.zeroize();
-
-        result.map(Renewed::Ready)
+            RefreshOutcome::Reauth | RefreshOutcome::ClientRejected => {
+                warn!(credential = %self.credential_name, "SSO refresh token spent, re-auth required");
+                Ok(None)
+            }
+        }
     }
+
+    /// [`access_token`](Self::access_token) for a caller with no re-auth outcome of its own to
+    /// return: a spent sign-in is the error `REAUTH_REQUIRED` is read off
+    /// (`credential-retrieval-api` Requirement 17 AC 14).
+    async fn renewed_access_token(&self) -> Result<Zeroizing<String>> {
+        self.access_token().await?.ok_or_else(|| {
+            DaemonError::ReauthRequired(
+                "the credential holds no usable Identity Center sign-in".into(),
+            )
+        })
+    }
+
+    async fn renew_role(&self, account_id: &str, role_name: &str) -> Result<Renewed> {
+        let Some(access_token) = self.access_token().await? else {
+            return Ok(Renewed::ReauthRequired(ReauthInput::Browser));
+        };
+        match self
+            .get_role_credentials(&access_token, account_id, role_name)
+            .await
+        {
+            Ok(credentials) => Ok(Renewed::Ready(credentials)),
+            Err(DaemonError::ReauthRequired(_)) => {
+                warn!(credential = %self.credential_name, "SSO access token refused, re-auth required");
+                Ok(Renewed::ReauthRequired(ReauthInput::Browser))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// A failure of a call made with the sealed access token.
+///
+/// Identity Center refusing the token itself — revoked, or signed out at the portal, though it has
+/// not reached its expiry — is a re-authentication at whichever call it surfaces, and only a new
+/// sign-in recovers it (`aws-idc-sso-sign-in` 5.3). Shared by every such call so none of them can
+/// report a revoked token as a refusal a changed request would fix, or as a failure a retry would
+/// clear. Every other failure keeps [`sdk_failure`]'s classification.
+fn token_failure<E>(
+    operation: &str,
+    e: aws_sdk_sts::error::SdkError<E, aws_sdk_sts::config::http::HttpResponse>,
+) -> DaemonError
+where
+    E: ProvideErrorMetadata + std::error::Error + 'static,
+{
+    if e.as_service_error()
+        .is_some_and(|se| se.code() == Some("UnauthorizedException"))
+    {
+        return DaemonError::ReauthRequired("Identity Center refused the access token".into());
+    }
+    sdk_failure(operation, e)
 }
 
 /// Clamp an IdP-supplied poll interval to a safe `u64` seconds value.
@@ -902,6 +1141,8 @@ mod tests {
                 role_name: "Developer".into(),
                 identity_type: Default::default(),
                 allowed_roles: Vec::new(),
+                remote: false,
+                callback_port: None,
             },
             encryption,
             dir.path().to_path_buf(),
@@ -928,6 +1169,8 @@ mod tests {
                 role_name: "Admin".into(),
                 identity_type: Default::default(),
                 allowed_roles: Vec::new(),
+                remote: false,
+                callback_port: None,
             },
             encryption,
             dir.path().to_path_buf(),
@@ -954,6 +1197,8 @@ mod tests {
                 role_name: "AdminAccess".into(),
                 identity_type: Default::default(),
                 allowed_roles: Vec::new(),
+                remote: false,
+                callback_port: None,
             },
             Arc::new(EncryptionService::new(generate_key().unwrap()).unwrap()),
             dir.to_path_buf(),
@@ -1033,6 +1278,59 @@ mod tests {
         );
     }
 
+    /// A token Identity Center refuses is a re-authentication at every call the daemon presents it
+    /// to, not only `GetRoleCredentials` (`aws-idc-sso-sign-in` 5.3). Read as a refusal — which is
+    /// what the shared SDK classification makes of any sub-500 service code — a listing would tell
+    /// the caller to change a request that is fine and leave the revoked token in place until it
+    /// expired.
+    #[tokio::test]
+    async fn a_refused_token_asks_for_reauth_wherever_it_surfaces() {
+        let mut server = mockito::Server::new_async().await;
+        let _refused = server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(401)
+            .with_header("content-type", "application/json")
+            .with_header("x-amzn-errortype", "UnauthorizedException")
+            .with_body(r#"{"message":"Session token not found or invalid"}"#)
+            .expect_at_least(3)
+            .create_async()
+            .await;
+        let dir = tempdir().unwrap();
+        let provider = stubbed(dir.path(), server.url());
+        let refusals = [
+            provider.list_accounts("revoked").await.err(),
+            provider.list_roles("revoked", "111122223333").await.err(),
+            provider
+                .get_role_credentials("revoked", "111122223333", "AdminAccess")
+                .await
+                .err(),
+        ];
+        for refused in refusals {
+            assert!(
+                matches!(refused, Some(DaemonError::ReauthRequired(_))),
+                "got {refused:?}"
+            );
+        }
+    }
+
+    /// A listing renews the sealed token as an unattended renewal does, so a credential with no
+    /// usable sign-in reports re-authentication rather than presenting nothing to Identity Center
+    /// (`credential-retrieval-api` Requirement 17 AC 14).
+    #[tokio::test]
+    async fn a_listing_with_no_sealed_sign_in_asks_for_reauth() {
+        let dir = tempdir().unwrap();
+        let provider = stubbed(dir.path(), "http://127.0.0.1:9".to_owned());
+        for refused in [
+            provider.accounts().await.err(),
+            provider.account_roles("111122223333").await.err(),
+        ] {
+            assert!(
+                matches!(refused, Some(DaemonError::ReauthRequired(_))),
+                "got {refused:?}"
+            );
+        }
+    }
+
     #[test]
     fn zeroize_scrubs_secrets_preserves_metadata() {
         let mut token = CachedSsoToken {
@@ -1043,6 +1341,7 @@ mod tests {
             client_secret: "cs-secret".into(),
             start_url: "https://example.awsapps.com/start".into(),
             region: "us-east-1".into(),
+            client_secret_expires_at: None,
         };
         token.zeroize();
 
@@ -1074,6 +1373,8 @@ mod tests {
                 role_name: "Developer".into(),
                 identity_type: Default::default(),
                 allowed_roles: Vec::new(),
+                remote: false,
+                callback_port: None,
             },
             encryption,
             dir.to_path_buf(),
@@ -1089,6 +1390,7 @@ mod tests {
                     client_secret: "secret".into(),
                     start_url: "https://example.awsapps.com/start".into(),
                     region: "us-east-1".into(),
+                    client_secret_expires_at: None,
                 })
                 .unwrap();
         }
@@ -1180,6 +1482,7 @@ mod tests {
                 client_secret: "secret".into(),
                 start_url: "https://example.awsapps.com/start".into(),
                 region: "us-east-1".into(),
+                client_secret_expires_at: None,
             })
             .unwrap();
         provider
@@ -1346,6 +1649,53 @@ mod tests {
         logout.assert_async().await;
     }
 
+    /// The usage-attribution marker reaches the wire: both the OIDC client that refreshes the
+    /// token and the SSO client that ends the sign-in carry the marker's `lib/` segment in the
+    /// user agent they send.
+    #[tokio::test]
+    async fn the_marker_reaches_the_wire() {
+        crate::user_agent::init_for_tests();
+        let dir = tempdir().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let token = server
+            .mock("POST", "/token")
+            .match_header("user-agent", crate::user_agent::marked_user_agent())
+            .with_status(200)
+            .with_body(r#"{"accessToken":"new-at","expiresIn":3600,"tokenType":"Bearer"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let logout = server
+            .mock("POST", "/logout")
+            .match_header("user-agent", crate::user_agent::marked_user_agent())
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let provider = expired_sign_in_at(dir.path(), server.url(), Some("rt"));
+        assert_eq!(
+            provider.logout(LIMIT).await.unwrap(),
+            Some(LogoutEnded::Accepted)
+        );
+        token.assert_async().await;
+        logout.assert_async().await;
+    }
+
+    /// `app/` names the application a call is made *for*, which is the consumer's slot, so the
+    /// clients the daemon builds leave it unset and self-identify through `lib/` instead.
+    #[test]
+    fn the_sdk_clients_set_no_app_name() {
+        let dir = tempdir().unwrap();
+        crate::user_agent::init_for_tests();
+        let provider = signed_in_at(dir.path(), "https://example.invalid".into(), None);
+        assert!(provider.create_oidc_client().config().app_name().is_none());
+        assert!(provider.create_sso_client().config().app_name().is_none());
+        assert_eq!(
+            provider.create_oidc_client().config().framework_metadata(),
+            vec![&crate::user_agent::framework_metadata().expect("the marker initialises")]
+        );
+    }
+
     /// The refresh and `Logout` share one bound: each answering inside it alone is not enough
     /// when together they do not (AC 18).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1481,5 +1831,403 @@ mod tests {
             "an unreadable token has no known expiry"
         );
         logout.assert_async().await;
+    }
+
+    /// An authorization-code sign-in against `endpoint`, on `callback_port` when given.
+    fn signing_in(
+        dir: &std::path::Path,
+        endpoint: String,
+        callback_port: Option<u16>,
+    ) -> SsoProvider {
+        SsoProvider::new(
+            "work".into(),
+            SsoConfig {
+                start_url: "https://example.awsapps.com/start".into(),
+                sso_region: "us-east-1".into(),
+                account_id: "111111111111".into(),
+                role_name: "Developer".into(),
+                identity_type: Default::default(),
+                allowed_roles: Vec::new(),
+                remote: false,
+                callback_port,
+            },
+            Arc::new(EncryptionService::new(generate_key().unwrap()).unwrap()),
+            dir.to_path_buf(),
+        )
+        .with_endpoint(endpoint)
+    }
+
+    const REGISTERED: &str = r#"{"clientId":"cid","clientSecret":"csecret","clientIdIssuedAt":1,"clientSecretExpiresAt":4102444800}"#;
+
+    /// What a browser does when Identity Center redirects it: one GET to the loopback listener.
+    fn redirect(uri: &str, query: &str) {
+        use std::io::{Read as _, Write as _};
+        let url = reqwest::Url::parse(uri).unwrap();
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", url.port().unwrap())).unwrap();
+        write!(
+            stream,
+            "GET {}?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            url.path()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+    }
+
+    fn query(url: &str) -> std::collections::HashMap<String, String> {
+        reqwest::Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect()
+    }
+
+    /// Requirements 2.1-2.7 end to end: a Registration with the authorization-code grants and the
+    /// port-less redirect, an authorize URL on the SDK's own OIDC origin, a forged redirect ignored,
+    /// and the real code exchanged with the verifier and the bound redirect URI, then sealed with
+    /// the Registration's expiry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_authorization_code_sign_in_redeems_the_code_with_its_verifier() {
+        use mockito::Matcher;
+        let dir = tempdir().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let register = server
+            .mock("POST", "/client/register")
+            .match_body(Matcher::AllOf(vec![
+                Matcher::Regex(r#""grantTypes":\["authorization_code","refresh_token"\]"#.into()),
+                Matcher::Regex(r#""redirectUris":\["http://127\.0\.0\.1/oauth/callback"\]"#.into()),
+                Matcher::Regex(r#""issuerUrl":"https://example\.awsapps\.com/start""#.into()),
+                Matcher::Regex(r#""scopes":\["sso:account:access"\]"#.into()),
+            ]))
+            .with_body(REGISTERED)
+            .expect(1)
+            .create_async()
+            .await;
+        let provider = signing_in(dir.path(), server.url(), None);
+        let pending = provider
+            .begin_auth_code()
+            .await
+            .expect("the sign-in begins");
+
+        let authorize = reqwest::Url::parse(pending.authorize_url()).unwrap();
+        assert_eq!(
+            authorize.origin(),
+            reqwest::Url::parse(&server.url()).unwrap().origin(),
+            "the OIDC origin the SDK resolves, override included"
+        );
+        assert_eq!(authorize.path(), "/authorize");
+        let q = query(pending.authorize_url());
+        assert_eq!(q["response_type"], "code");
+        assert_eq!(q["client_id"], "cid");
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert_eq!(q["scopes"], "sso:account:access");
+        assert!(
+            !q.contains_key("scope"),
+            "Identity Center's parameter is `scopes`"
+        );
+        assert!(q["state"].len() >= 43, "at least 32 random bytes");
+        let redirect_uri = q["redirect_uri"].clone();
+        assert!(
+            redirect_uri.starts_with("http://127.0.0.1:")
+                && redirect_uri.ends_with("/oauth/callback"),
+            "{redirect_uri}"
+        );
+
+        let token = server
+            .mock("POST", "/token")
+            .match_body(Matcher::AllOf(vec![
+                Matcher::Regex(r#""grantType":"authorization_code""#.into()),
+                Matcher::Regex(r#""code":"the-code""#.into()),
+                Matcher::Regex(format!(
+                    r#""redirectUri":"{}""#,
+                    regex_escape(&redirect_uri)
+                )),
+                Matcher::Regex(r#""codeVerifier":"[A-Za-z0-9_-]{43}""#.into()),
+                Matcher::Regex(r#""clientId":"cid""#.into()),
+                Matcher::Regex(r#""clientSecret":"csecret""#.into()),
+            ]))
+            .with_body(
+                r#"{"accessToken":"at","expiresIn":3600,"refreshToken":"rt","tokenType":"Bearer"}"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let state = q["state"].clone();
+        let browser = std::thread::spawn(move || {
+            // Another local process pokes the port first; the wait must not end on it (2.5).
+            redirect(&redirect_uri, "code=forged&state=not-the-state");
+            redirect(&redirect_uri, &format!("code=the-code&state={state}"));
+        });
+        let cached = provider
+            .finish_auth_code(pending)
+            .await
+            .expect("the sign-in completes");
+        browser.join().unwrap();
+
+        register.assert_async().await;
+        token.assert_async().await;
+        assert_eq!(cached.access_token, "at");
+        let sealed = provider.load_token().unwrap();
+        assert_eq!(sealed.refresh_token.as_deref(), Some("rt"));
+        assert_eq!(sealed.client_id, "cid");
+        assert_eq!(sealed.client_secret_expires_at, Some(4_102_444_800));
+    }
+
+    /// A redirect with the matching `state` and an `error` ends the sign-in with Identity Center's
+    /// reason, and nothing is sealed (2.5, 4.3).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_denied_sign_in_carries_the_reason_and_seals_nothing() {
+        let dir = tempdir().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/client/register")
+            .with_body(REGISTERED)
+            .create_async()
+            .await;
+        let token = server.mock("POST", "/token").expect(0).create_async().await;
+        let provider = signing_in(dir.path(), server.url(), None);
+        let pending = provider.begin_auth_code().await.unwrap();
+        let q = query(pending.authorize_url());
+        let (uri, state) = (q["redirect_uri"].clone(), q["state"].clone());
+        let browser = std::thread::spawn(move || {
+            redirect(&uri, &format!("error=access_denied&state={state}"))
+        });
+        match provider.finish_auth_code(pending).await {
+            Err(SignInFailure::Failed(e)) => assert!(e.detail().contains("access_denied"), "{e}"),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+        browser.join().unwrap();
+        token.assert_async().await;
+        assert!(provider.load_token().is_err(), "nothing sealed");
+    }
+
+    /// A stored `callback_port` is the port the listener binds and the URL names; a taken one fails
+    /// naming the port, before anything is registered (2.2).
+    #[tokio::test]
+    async fn a_fixed_callback_port_is_bound_or_named() {
+        let dir = tempdir().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        server
+            .mock("POST", "/client/register")
+            .with_body(REGISTERED)
+            .create_async()
+            .await;
+        let pending = signing_in(dir.path(), server.url(), Some(free))
+            .begin_auth_code()
+            .await
+            .expect("a free port binds");
+        assert_eq!(
+            query(pending.authorize_url())["redirect_uri"],
+            format!("http://127.0.0.1:{free}/oauth/callback")
+        );
+
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let mut server = mockito::Server::new_async().await;
+        let register = server
+            .mock("POST", "/client/register")
+            .expect(0)
+            .create_async()
+            .await;
+        match signing_in(dir.path(), server.url(), Some(port))
+            .begin_auth_code()
+            .await
+        {
+            Err(SignInFailure::Failed(e)) => assert!(e.detail().contains(&port.to_string()), "{e}"),
+            other => panic!("expected a bind failure, got {:?}", other.map(|_| ())),
+        }
+        register.assert_async().await;
+    }
+
+    /// Requirement 1.7: only a Registration Identity Center refuses for its shape is
+    /// `AuthCodeRefused`. Every other failure keeps the class `sdk_failure` gave it, so a refusal
+    /// no retry clears does not read as a throttle or a server error.
+    #[tokio::test]
+    async fn only_a_refused_registration_names_the_device_code_remedy() {
+        for (status, code, expected) in [
+            (400, Some("InvalidClientMetadataException"), "remedy"),
+            (400, Some("InvalidRedirectUriException"), "remedy"),
+            (400, Some("InvalidRequestException"), "remedy"),
+            (400, Some("InvalidScopeException"), "remedy"),
+            (400, Some("UnsupportedGrantTypeException"), "remedy"),
+            (403, Some("AccessDeniedException"), "refused"),
+            (400, Some("SlowDownException"), "transient"),
+            (500, Some("InternalServerException"), "transient"),
+            (500, None, "transient"),
+        ] {
+            let dir = tempdir().unwrap();
+            let mut server = mockito::Server::new_async().await;
+            answering(server.mock("POST", "/client/register"), status, code)
+                .create_async()
+                .await;
+            let outcome = signing_in(dir.path(), server.url(), None)
+                .begin_auth_code()
+                .await;
+            let actual = match &outcome {
+                Err(SignInFailure::AuthCodeRefused(reason)) => {
+                    assert_eq!(reason, "refused", "{code:?}");
+                    "remedy"
+                }
+                Err(SignInFailure::Failed(DaemonError::ProviderRefused(_))) => "refused",
+                Err(SignInFailure::Failed(DaemonError::Provider(_))) => "transient",
+                other => panic!("{code:?}: unexpected {:?}", other.as_ref().map(|_| ())),
+            };
+            assert_eq!(actual, expected, "{code:?}");
+        }
+    }
+
+    /// Requirement 3.1: the legacy Registration is retried only when the device-code one is
+    /// refused for its shape, never after a server error that would leave a sign-in unable to
+    /// refresh.
+    #[tokio::test]
+    async fn the_legacy_registration_follows_only_a_refusal() {
+        use mockito::Matcher;
+        for (status, code, retried) in [
+            (400, Some("InvalidRequestException"), true),
+            (500, Some("InternalServerException"), false),
+        ] {
+            let dir = tempdir().unwrap();
+            let mut server = mockito::Server::new_async().await;
+            answering(
+                server
+                    .mock("POST", "/client/register")
+                    .match_body(Matcher::Regex("grantTypes".into())),
+                status,
+                code,
+            )
+            .create_async()
+            .await;
+            let legacy = server
+                .mock("POST", "/client/register")
+                .match_body(Matcher::JsonString(
+                    r#"{"clientName":"credsd","clientType":"public"}"#.into(),
+                ))
+                .with_body(REGISTERED)
+                .expect(usize::from(retried))
+                .create_async()
+                .await;
+            server
+                .mock("POST", "/device_authorization")
+                .with_body(r#"{"deviceCode":"dc","userCode":"ABCD-EFGH","verificationUri":"https://device.example/","verificationUriComplete":"https://device.example/?user_code=ABCD-EFGH","expiresIn":600,"interval":5}"#)
+                .create_async()
+                .await;
+            let mut provider = signing_in(dir.path(), server.url(), None);
+            provider.config.remote = true;
+            let started = provider.start_auth().await;
+            assert_eq!(started.is_ok(), retried, "{code:?}: {started:?}");
+            if let Ok(start) = started {
+                assert_eq!(start.verification_uri, "https://device.example/");
+                assert_eq!(start.expires_in, STEP_BOUND, "capped at the step bound");
+            }
+            legacy.assert_async().await;
+        }
+    }
+
+    /// Requirement 3.3: a device authorization whose expiry is missing, which the SDK reports as
+    /// zero, still polls to the step bound rather than timing out before the first poll.
+    #[tokio::test]
+    async fn a_missing_device_code_expiry_waits_the_step_bound() {
+        let dir = tempdir().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/client/register")
+            .with_body(REGISTERED)
+            .create_async()
+            .await;
+        server
+            .mock("POST", "/device_authorization")
+            .with_body(r#"{"deviceCode":"dc","userCode":"ABCD-EFGH","verificationUri":"https://device.example/","interval":5}"#)
+            .create_async()
+            .await;
+        let mut provider = signing_in(dir.path(), server.url(), None);
+        provider.config.remote = true;
+        let start = provider
+            .start_auth()
+            .await
+            .expect("device authorization starts");
+        assert_eq!(start.expires_in, STEP_BOUND);
+    }
+
+    /// Requirement 5.3: an unexpired access token Identity Center refuses at `GetRoleCredentials`
+    /// as `UnauthorizedException` (a portal sign-out, a revocation) is a re-auth; any other refusal
+    /// stays a transient failure.
+    #[tokio::test]
+    async fn a_refused_access_token_asks_for_reauth() {
+        for (status, code, reauth) in [
+            (401, Some("UnauthorizedException"), true),
+            (500, Some("InternalServerException"), false),
+            (500, None, false),
+        ] {
+            let dir = tempdir().unwrap();
+            let mut server = mockito::Server::new_async().await;
+            let token = server.mock("POST", "/token").expect(0).create_async().await;
+            answering(server.mock("GET", mockito::Matcher::Any), status, code)
+                .expect(1)
+                .create_async()
+                .await;
+            let provider = signed_in_at(dir.path(), server.url(), Some("at"));
+            match (provider.renew().await, reauth) {
+                (Ok(Renewed::ReauthRequired(ReauthInput::Browser)), true) | (Err(_), false) => {}
+                (other, _) => panic!("{code:?}: unexpected {other:?}"),
+            }
+            token.assert_async().await;
+        }
+    }
+
+    /// Requirement 5.3: a refresh Identity Center refuses as `InvalidClientException` is a re-auth
+    /// for unattended refresh, not a transient failure the store would retry forever.
+    #[tokio::test]
+    async fn a_rejected_registration_asks_for_reauth() {
+        let dir = tempdir().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let token = answering(
+            server.mock("POST", "/token"),
+            401,
+            Some("InvalidClientException"),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+        let provider = expired_sign_in_at(dir.path(), server.url(), Some("rt"));
+        match provider.renew().await {
+            Ok(Renewed::ReauthRequired(ReauthInput::Browser)) => {}
+            other => panic!("expected ReauthRequired, got {other:?}"),
+        }
+        token.assert_async().await;
+    }
+
+    /// Requirement 5.3: a sealed Registration that has expired asks for re-auth without asking
+    /// Identity Center; one whose expiry is unknown is still refreshed (5.4).
+    #[tokio::test]
+    async fn an_expired_registration_asks_for_reauth_without_a_refresh() {
+        let dir = tempdir().unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let token = server.mock("POST", "/token").expect(0).create_async().await;
+        let provider = expired_sign_in_at(dir.path(), server.url(), Some("rt"));
+        let mut sealed = provider.load_token().unwrap();
+        sealed.client_secret_expires_at = Some(Utc::now().timestamp() - 1);
+        provider.persist_token(&sealed).unwrap();
+        match provider.renew().await {
+            Ok(Renewed::ReauthRequired(ReauthInput::Browser)) => {}
+            other => panic!("expected ReauthRequired, got {other:?}"),
+        }
+        token.assert_async().await;
+    }
+
+    /// Requirement 5.4 and the design's Migration: a token sealed before the Registration expiry
+    /// existed reads as expiry unknown.
+    #[test]
+    fn a_token_sealed_without_a_registration_expiry_reads_as_unknown() {
+        let old: CachedSsoToken = serde_json::from_str(
+            r#"{"access_token":"at","expires_at":"2999-01-01T00:00:00Z","refresh_token":"rt",
+                "client_id":"c","client_secret":"s","start_url":"u","region":"r"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.client_secret_expires_at, None);
     }
 }

@@ -185,8 +185,8 @@ by path. No new dependency.
    `presence/revoke`, `presence/status`; which methods are gated, and how approval completes
    them
 5. Errors — the application error code and each `data.code`: `ENVIRONMENT_NOT_FOUND`,
-   `REAUTH_REQUIRED`, `WRONG_CREDENTIAL_TYPE`, `PROVIDER_UNAVAILABLE`, `INTERNAL`,
-   `AUTH_TIMEOUT`, `AUTH_CANCELLED`, `APPROVAL_REQUIRED`, `APPROVAL_REFUSED`,
+   `REAUTH_REQUIRED`, `WRONG_CREDENTIAL_TYPE`, `PROVIDER_UNAVAILABLE`, `PROVIDER_REFUSED`,
+   `INTERNAL`, `AUTH_TIMEOUT`, `AUTH_CANCELLED`, `APPROVAL_REQUIRED`, `APPROVAL_REFUSED`,
    `REQUEST_NOT_FOUND`, with the remediation each carries
 
 **Source of truth:** `crates/credsd-core/src/rpc/methods.rs` and

@@ -14,7 +14,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use aws_sdk_sts::error::ProvideErrorMetadata as _;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -338,7 +337,7 @@ impl AwsWebIdentityProvider {
 
     /// Federate the OIDC JWT to short-lived AWS credentials.
     async fn assume_role(&self, web_identity_token: &str) -> Result<Credentials> {
-        let conf = aws_sdk_sts::Config::builder()
+        let mut conf = aws_sdk_sts::Config::builder()
             .region(aws_sdk_sts::config::Region::new(self.config.region.clone()))
             .behavior_version(aws_sdk_sts::config::BehaviorVersion::latest())
             // Matches the token-endpoint client: the serial pre-warm loop would
@@ -347,9 +346,11 @@ impl AwsWebIdentityProvider {
                 aws_sdk_sts::config::timeout::TimeoutConfig::builder()
                     .operation_timeout(std::time::Duration::from_secs(30))
                     .build(),
-            )
-            .build();
-        let sts = aws_sdk_sts::Client::from_conf(conf);
+            );
+        if let Some(md) = crate::user_agent::framework_metadata() {
+            conf.push_framework_metadata(md);
+        }
+        let sts = aws_sdk_sts::Client::from_conf(conf.build());
 
         let session_name = self
             .config
@@ -365,18 +366,7 @@ impl AwsWebIdentityProvider {
             .set_duration_seconds(self.config.duration_seconds)
             .send()
             .await
-            .map_err(|e| {
-                // The service message, not a Debug dump of the SdkError — CONTRIBUTING.md forbids
-                // the latter, and the most common failure here (the role's trust policy rejecting
-                // this issuer → AccessDenied) is precisely the case where the message is the
-                // whole answer.
-                DaemonError::provider(format!(
-                    "AssumeRoleWithWebIdentity failed: {}",
-                    e.as_service_error()
-                        .and_then(|se| se.message())
-                        .unwrap_or("see daemon log for the SDK error")
-                ))
-            })?;
+            .map_err(|e| crate::providers::sdk_failure("AssumeRoleWithWebIdentity", e))?;
 
         let creds = resp
             .credentials()

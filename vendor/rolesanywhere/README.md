@@ -20,6 +20,10 @@ cite the public Go credential helper (`signer.go`, `credentials.go`, `serve.go`)
 - The test fixtures in `tst/certs/` were pruned to the set this crate's own tests read, and
   the test CA hierarchy was regenerated with neutral subjects. `tst/certs/README.md` has the
   generation recipe.
+- `SignRequestInput` carries a `user_agent: Option<String>`, which `sign_request_with_identity`
+  adds as a `User-Agent` header after signing. Upstream sends no `User-Agent` at all. The field
+  is expected to land upstream rather than stay a local delta; until it does, dropping it is
+  what a swap for the published crate would require.
 
 ## Caveats
 

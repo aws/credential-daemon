@@ -36,24 +36,25 @@ pub mod methods;
 pub mod uds;
 
 pub use methods::{
-    AccountInfo, BootstrapRespondParams, BootstrapResult, BoundaryGetResult, BoundaryParams,
-    BoundarySetParams, BoundarySetResult, BoundaryUnsetResult, Claim, ConfigGetParams,
-    ConfigGetResult, ConfigSetParams, ConfigUnsetParams, CredentialEntry, CredentialLogoutParams,
-    CredentialRemoveParams, CredentialResult, CredentialSourceType, CredentialSummary,
-    CredentialTagParams, CredentialType, DescribeParams, EnvRemoveParams, GetBatchParams,
-    GetBatchResult, GetParams, HealthResult, ImportOutcome, ImportParams, ImportProfile,
-    ImportStatus, ListParams, ListResult, LogoutResult, Material, OkResult, ProfileBootstrapParams,
-    ProfileLoginParams, ProfileManifest, ProgressParams, Projection, Provenance, ProviderLogout,
-    ProviderParams, ProviderParamsAwsLogin, ProviderParamsAwsWebIdentity, ProviderParamsIamUser,
-    ProviderParamsJwt, ProviderParamsJwtBearer, ProviderParamsOauth, ProviderParamsRa,
-    ProviderParamsSso, ProviderParamsStaticSecret, RevalidateParams, Scope, SessionStatus,
-    METHOD_BOUNDARY_GET, METHOD_BOUNDARY_SET, METHOD_BOUNDARY_UNSET, METHOD_CONFIG_GET,
-    METHOD_CONFIG_SET, METHOD_CONFIG_UNSET, METHOD_CREDENTIAL_BOOTSTRAP,
-    METHOD_CREDENTIAL_BOOTSTRAP_RESPOND, METHOD_CREDENTIAL_GET, METHOD_CREDENTIAL_IMPORT,
-    METHOD_CREDENTIAL_LIST, METHOD_CREDENTIAL_LOGIN, METHOD_CREDENTIAL_LOGOUT,
-    METHOD_CREDENTIAL_REMOVE, METHOD_CREDENTIAL_TAG, METHOD_ENVIRONMENT_CREDENTIALS,
-    METHOD_ENV_REMOVE, METHOD_FILE_REVALIDATE, METHOD_PROFILE_DESCRIBE, METHOD_SYSTEM_HEALTH,
-    NOTIFICATION_PROGRESS,
+    AccountEntry, AccountInfo, AccountsParams, AccountsResult, BootstrapRespondParams,
+    BootstrapResult, BoundaryGetResult, BoundaryParams, BoundarySetParams, BoundarySetResult,
+    BoundaryUnsetResult, Claim, ConfigGetParams, ConfigGetResult, ConfigSetParams,
+    ConfigUnsetParams, CredentialEntry, CredentialLogoutParams, CredentialRemoveParams,
+    CredentialResult, CredentialSourceType, CredentialSummary, CredentialTagParams, CredentialType,
+    DescribeParams, EnvRemoveParams, GetBatchParams, GetBatchResult, GetParams, HealthResult,
+    ImportOutcome, ImportParams, ImportProfile, ImportStatus, ListParams, ListResult, LogoutResult,
+    Material, OkResult, ProfileBootstrapParams, ProfileLoginParams, ProfileManifest,
+    ProgressParams, Projection, Provenance, ProviderLogout, ProviderParams, ProviderParamsAwsLogin,
+    ProviderParamsAwsWebIdentity, ProviderParamsIamUser, ProviderParamsJwt,
+    ProviderParamsJwtBearer, ProviderParamsOauth, ProviderParamsRa, ProviderParamsSso,
+    ProviderParamsStaticSecret, RevalidateParams, RoleEntry, RolesParams, RolesResult, Scope,
+    SessionStatus, METHOD_BOUNDARY_GET, METHOD_BOUNDARY_SET, METHOD_BOUNDARY_UNSET,
+    METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_CONFIG_UNSET, METHOD_CREDENTIAL_ACCOUNTS,
+    METHOD_CREDENTIAL_BOOTSTRAP, METHOD_CREDENTIAL_BOOTSTRAP_RESPOND, METHOD_CREDENTIAL_GET,
+    METHOD_CREDENTIAL_IMPORT, METHOD_CREDENTIAL_LIST, METHOD_CREDENTIAL_LOGIN,
+    METHOD_CREDENTIAL_LOGOUT, METHOD_CREDENTIAL_REMOVE, METHOD_CREDENTIAL_ROLES,
+    METHOD_CREDENTIAL_TAG, METHOD_ENVIRONMENT_CREDENTIALS, METHOD_ENV_REMOVE,
+    METHOD_FILE_REVALIDATE, METHOD_PROFILE_DESCRIBE, METHOD_SYSTEM_HEALTH, NOTIFICATION_PROGRESS,
 };
 
 /// Wire protocol revision, reported by `system/health`.
@@ -263,6 +264,26 @@ pub struct RpcError {
     pub data: Option<Map<String, Value>>,
 }
 
+/// `data.reason` of an `aws-idc-sso` sign-in Identity Center refused the authorization-code flow
+/// for (`PROVIDER_UNAVAILABLE`, `aws-idc-sso-sign-in` 1.7).
+pub const REASON_AUTH_CODE_REFUSED: &str = "auth_code_refused";
+/// `data.reason` of an authorization-code sign-in whose redirect never arrived (`AUTH_TIMEOUT`,
+/// `aws-idc-sso-sign-in` 2.6).
+pub const REASON_REDIRECT_TIMEOUT: &str = "redirect_timeout";
+
+/// `reason` of an `enter_account_id` or `enter_role_name` step whose listing Identity Center
+/// refused (`aws-idc-sso-sign-in` 4.4).
+pub const REASON_LISTING_REFUSED: &str = "listing_refused";
+/// `reason` of one whose listing was throttled, unavailable, timed out, or which the daemon
+/// cannot place in either class (4.4).
+pub const REASON_LISTING_UNAVAILABLE: &str = "listing_unavailable";
+/// `data.reason` of the `VALIDATION_ERROR` refusing a step answer that does not satisfy the rule
+/// `credential-retrieval-api` Requirement 17 AC 2 sets for the same param (4.4).
+pub const REASON_MALFORMED_STEP_ANSWER: &str = "malformed_step_answer";
+/// `data.reason` of the `INTERNAL` refusing a listing whose result would not frame
+/// (`credential-retrieval-api` Requirement 17 AC 14).
+pub const REASON_RESULT_TOO_LARGE: &str = "result_too_large";
+
 /// Discriminator for a domain failure, carried as `data.code`. Never expressed
 /// as a numeric `code`.
 ///
@@ -296,6 +317,10 @@ pub enum DomainCode {
     /// because codes are never repurposed (Requirement 8 AC 5).
     RoleSelectionUnsupported,
     ProviderUnavailable,
+    /// A provider or upstream service refused what was presented: a start URL its Identity Center
+    /// instance does not serve, a key pair AWS does not recognize, an MFA code it rejects, a
+    /// region in no AWS partition. A retry clears a `ProviderUnavailable` and never this.
+    ProviderRefused,
     Internal,
     /// The caller's `config.toml` or `credentials.toml` has drifted from its sealed snapshot.
     /// Credential operations are blocked. Run `creds revalidate` after verifying the contents;
@@ -303,7 +328,9 @@ pub enum DomainCode {
     ConfigDrifted,
     /// The caller's `config.toml` or `credentials.toml` parses but does not validate, so nothing
     /// is served or listed. The message names what fails, such as a credential and tag key
-    /// (`credential-tags` Requirement 1.5). Fix the file, then run `creds revalidate`.
+    /// (`credential-tags` Requirement 1.5). Fix the file, then run `creds revalidate`. Also an
+    /// `aws-iam-user` credential whose stored access key ID cannot be signed
+    /// (`aws-identity-replace` Requirement 1.5), which only `creds bootstrap` replaces.
     ConfigInvalid,
     /// The caller's integrity record cannot be opened, so neither file can be verified
     /// (`drift-detection` Requirement 10.6). Run `creds revalidate`: its approval shows both files
@@ -519,6 +546,15 @@ impl RpcError {
         error
     }
 
+    /// `self` with `data.reason` set, for a failure a client keys a hint on rather than on the
+    /// message text: [`REASON_AUTH_CODE_REFUSED`] or [`REASON_REDIRECT_TIMEOUT`].
+    pub fn with_reason(mut self, reason: &str) -> Self {
+        if let Some(data) = self.data.as_mut() {
+            data.insert("reason".into(), Value::String(reason.to_owned()));
+        }
+        self
+    }
+
     /// The `data.reason` of a refusal that carries one.
     pub fn reason(&self) -> Option<&str> {
         self.data.as_ref()?.get("reason")?.as_str()
@@ -691,6 +727,7 @@ mod tests {
                 "ROLE_SELECTION_UNSUPPORTED",
             ),
             (DomainCode::ProviderUnavailable, "PROVIDER_UNAVAILABLE"),
+            (DomainCode::ProviderRefused, "PROVIDER_REFUSED"),
             (DomainCode::Internal, "INTERNAL"),
             (DomainCode::AuthTimeout, "AUTH_TIMEOUT"),
             (DomainCode::AuthCancelled, "AUTH_CANCELLED"),

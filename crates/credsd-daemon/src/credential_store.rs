@@ -22,6 +22,7 @@ use crate::providers::roles_anywhere::RolesAnywhereProvider;
 use crate::providers::sso::SsoProvider;
 use crate::providers::{CredentialProvider, ReauthInput, Renewed, Renewer};
 use credsd_core::credentials::CredentialData;
+use credsd_core::error::DaemonError;
 use credsd_core::policy::PolicyDocument;
 use credsd_core::providers::scope::{self, Failure, Layer, LayerError};
 
@@ -36,11 +37,17 @@ pub enum Lookup {
     Ready(Credentials),
     ReauthRequired(ReauthInput),
     /// Renewal failed with a real error and no valid cache remains — the credential is
-    /// configured but temporarily unavailable (expired/rejected Roles Anywhere cert, SSO/STS
-    /// AccessDenied, throttling, network). The `String` is the provider's cause, surfaced to
-    /// the caller so a failure reads as its actual reason, not as a missing env. Every
-    /// provider reaches this the same way: a `renew()` that returns `Err`.
+    /// configured but could not be renewed (throttling, a 5xx, network). A `roles-anywhere`
+    /// failure arrives here whatever it was, a rejected or expired certificate included, because
+    /// that source classifies none of its failures. The `String` is the provider's cause,
+    /// surfaced to the caller so a failure reads as its actual reason, not as a missing env.
+    /// Every provider reaches this the same way: a `renew()` that returns `Err`.
     Unavailable(String),
+    /// The same, for a renewal the provider refused: a retry clears an `Unavailable` and never a
+    /// `Refused`.
+    Refused(String),
+    /// The same, for a stored setting the provider refuses to act on: only the user clears it.
+    Invalid(String),
     Unknown,
 }
 
@@ -163,11 +170,14 @@ const RENEWAL_LOCK_BUDGET: crate::server::write_lock::Budget = crate::server::wr
     wait: std::time::Duration::from_secs(10),
     hold: std::time::Duration::from_secs(60),
 };
-/// Shorter under test so both bounds are reachable without a minute-long test. Same code path.
+/// Shorter under test so the wait is reachable without a minute-long test. The hold stays in
+/// seconds: the first provider call in a test process pays around 250 ms of one-time client
+/// initialisation, so a hold near that cancels the body before the request is even issued, and
+/// whichever test ran first would fail. Same code path.
 #[cfg(test)]
 const RENEWAL_LOCK_BUDGET: crate::server::write_lock::Budget = crate::server::write_lock::Budget {
     wait: std::time::Duration::from_millis(50),
-    hold: std::time::Duration::from_millis(250),
+    hold: std::time::Duration::from_secs(5),
 };
 
 /// The provider for `source`, sealing and reading its material under `data_dir`, or `None` for a
@@ -377,9 +387,8 @@ impl CredentialStore {
     }
 
     /// Point scope layers at `endpoint` rather than the regional STS endpoint.
-    #[cfg(test)]
-    pub fn with_sts_endpoint(mut self, endpoint: String) -> Self {
-        self.sts_endpoint = Some(endpoint);
+    pub fn with_sts_endpoint(mut self, endpoint: Option<String>) -> Self {
+        self.sts_endpoint = endpoint;
         self
     }
 
@@ -561,43 +570,43 @@ impl CredentialStore {
             .await
     }
 
-    /// Renew `key` if `due` says the cached entry (or its absence) needs it. Callers queue on a
-    /// per-credential lock and `due` is checked again once each holds it, so a caller queued
-    /// behind a renewal reuses that entry instead of spending the rotating refresh token again.
-    /// `None` means the entry was already fresh enough by the time the lock was taken.
-    async fn renew_single_flight(
-        &self,
-        key: &CacheKey,
-        renewer: &dyn Renewer,
-        due: impl Fn(Option<&Credentials>) -> bool,
-    ) -> crate::error::Result<Option<Renewed>> {
-        let turn = {
-            let mut turns = self.renew_turns.lock().unwrap_or_else(|e| e.into_inner());
-            Arc::clone(turns.entry((key.0, key.1.clone())).or_default())
-        };
-        let _turn = turn.lock().await;
+    /// The turn every renewal of one credential queues on, so a caller queued behind one reuses
+    /// its entry instead of spending the rotating refresh token again.
+    fn renew_turn(&self, uid: u32, credential: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self.renew_turns.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(turns.entry((uid, credential.to_owned())).or_default())
+    }
 
-        if !due(self.cache.read().await.get(key)) {
-            return Ok(None);
-        }
-        // Renewal writes into the same per-credential directory a staged bootstrap installs
-        // into, so it runs under the same per-uid lock `commit_bootstrap` takes — otherwise a
-        // renewal can land mid-install and leave config pointing at one provider's material
-        // while an older or newer provider's bytes are sealed under it. Bounded on both sides by
-        // `RENEWAL_LOCK_BUDGET`; the error is the provider cause `get_by_credential` already
-        // routes to its cache/reauth/`Unavailable` precedence. The drift check runs inside the
-        // hold, so a hand-edit landing after this state loaded is refused before anything seals.
-        let renewed = crate::server::write_lock::under(
+    /// Run `call` the way a renewal runs: under the caller's per-uid write lock on
+    /// `RENEWAL_LOCK_BUDGET`, with the shared records check inside the hold.
+    ///
+    /// Renewal writes into the same per-credential directory a staged bootstrap installs
+    /// into, so it runs under the same per-uid lock `commit_bootstrap` takes — otherwise a
+    /// renewal can land mid-install and leave config pointing at one provider's material
+    /// while an older or newer provider's bytes are sealed under it. Bounded on both sides by
+    /// `RENEWAL_LOCK_BUDGET`; the error is the provider cause `get_by_credential` already
+    /// routes to its cache/reauth/`Unavailable` precedence. The drift check runs inside the
+    /// hold, so a hand-edit landing after this state loaded is refused before anything seals.
+    ///
+    /// A `credential/accounts` or `credential/roles` listing refreshes the same sealed token
+    /// through here (`credential-retrieval-api` Requirement 17 AC 14): a second lock of its own
+    /// would skip the check and race this one on the rotating refresh token.
+    pub(crate) async fn under_renewal_lock<T>(
+        &self,
+        uid: u32,
+        call: impl AsyncFnOnce() -> crate::error::Result<T>,
+    ) -> crate::error::Result<T> {
+        crate::server::write_lock::under(
             &self.bootstrap_lock,
-            key.0,
+            uid,
             RENEWAL_LOCK_BUDGET,
             async |held| {
-                (self.records_check)(&held, key.0).map_err(|reason| {
+                (self.records_check)(&held, uid).map_err(|reason| {
                     crate::error::DaemonError::provider(format!(
                         "renewal refused: the credential records are not verified: {reason}"
                     ))
                 })?;
-                renewer.renew().await
+                call().await
             },
         )
         .await
@@ -611,7 +620,28 @@ impl CredentialStore {
                 },
                 expired.limit(RENEWAL_LOCK_BUDGET).as_secs(),
             ))
-        })??;
+        })?
+    }
+
+    /// Renew `key` if `due` says the cached entry (or its absence) needs it. Callers queue on a
+    /// per-credential lock and `due` is checked again once each holds it, so a caller queued
+    /// behind a renewal reuses that entry instead of spending the rotating refresh token again.
+    /// `None` means the entry was already fresh enough by the time the lock was taken.
+    async fn renew_single_flight(
+        &self,
+        key: &CacheKey,
+        renewer: &dyn Renewer,
+        due: impl Fn(Option<&Credentials>) -> bool,
+    ) -> crate::error::Result<Option<Renewed>> {
+        let turn = self.renew_turn(key.0, &key.1);
+        let _turn = turn.lock().await;
+
+        if !due(self.cache.read().await.get(key)) {
+            return Ok(None);
+        }
+        let renewed = self
+            .under_renewal_lock(key.0, async || renewer.renew().await)
+            .await?;
         if let Renewed::Ready(creds) = &renewed {
             // An expired entry is never served, so it goes: what stays is unexpired material for
             // pairs the sign-in actually granted, which Identity Center bounds, not the caller.
@@ -657,7 +687,7 @@ impl CredentialStore {
         // Either way we never serve an expired entry — that would keep the daemon handing out
         // dead credentials until the next successful renewal.
         let mut reauth: Option<ReauthInput> = None;
-        let mut failure: Option<String> = None;
+        let mut failure: Option<DaemonError> = None;
         let renewer = match &selected {
             Some(renewer) => Some(renewer.as_ref()),
             None => provider.and_then(|p| p.renewer()),
@@ -676,7 +706,7 @@ impl CredentialStore {
                 Ok(None) => {}
                 Err(e) => {
                     error!(credential = %credential, error = %escape_log(&e), "credential renewal failed");
-                    failure = Some(e.detail());
+                    failure = Some(e);
                 }
             }
         }
@@ -688,12 +718,14 @@ impl CredentialStore {
             }
         }
 
-        // Precedence: an actionable re-auth beats a transient failure, which beats "unknown".
-        // A hard `renew()` error with no valid cache is `Unavailable(cause)`, not `Unknown`, so
+        // Precedence: an actionable re-auth beats a failed renewal, which beats "unknown".
+        // A hard `renew()` error with no valid cache carries its cause, not `Unknown`, so
         // the caller sees the real reason instead of a spurious "env not found".
         match (reauth, failure) {
             (Some(input), _) => Lookup::ReauthRequired(input),
-            (None, Some(cause)) => Lookup::Unavailable(cause),
+            (None, Some(DaemonError::ProviderRefused(cause))) => Lookup::Refused(cause),
+            (None, Some(DaemonError::ConfigInvalid(cause))) => Lookup::Invalid(cause),
+            (None, Some(error)) => Lookup::Unavailable(error.detail()),
             (None, None) => Lookup::Unknown,
         }
     }
@@ -760,6 +792,10 @@ impl CredentialStore {
         let store = Arc::clone(self);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            // `interval` ticks at once, which would warm under the write lock the request that
+            // triggered this state load is about to need. `reset` moves the first tick a full
+            // period out.
+            interval.reset();
             loop {
                 interval.tick().await;
                 store.refresh_all().await;
@@ -810,6 +846,8 @@ mod tests {
                         role_name: "Developer".into(),
                         identity_type: Default::default(),
                         allowed_roles: Vec::new(),
+                        remote: false,
+                        callback_port: None,
                     }),
                 )
             })
@@ -893,6 +931,9 @@ mod tests {
             Lookup::Ready(_) => panic!("renewed while the bootstrap lock was held elsewhere"),
             Lookup::ReauthRequired(_) => panic!("a deferred renewal is not a re-auth"),
             Lookup::Unknown => panic!("a deferred renewal must report its cause, not Unknown"),
+            Lookup::Refused(_) | Lookup::Invalid(_) => {
+                panic!("a deferred renewal is not a refusal")
+            }
         }
         assert_eq!(renewals.load(std::sync::atomic::Ordering::SeqCst), 0);
 
@@ -1142,8 +1183,8 @@ mod tests {
         }
     }
 
-    /// A renewer that fails with a real error (expired/rejected cert, AccessDenied, throttle).
-    /// Every provider reaches the store this way — a `renew()` returning `Err`.
+    /// A renewer that fails with an unclassified error, as `roles-anywhere` does for every
+    /// failure it meets. Every provider reaches the store this way — a `renew()` returning `Err`.
     struct Failing;
     #[async_trait::async_trait]
     impl crate::providers::Renewer for Failing {
@@ -1160,6 +1201,40 @@ mod tests {
         }
         fn mode_name(&self) -> &'static str {
             "failing"
+        }
+    }
+
+    /// A renewer whose provider refused what it presented, which no retry changes.
+    struct Refusing;
+    #[async_trait::async_trait]
+    impl crate::providers::Renewer for Refusing {
+        async fn renew(&self) -> crate::error::Result<Renewed> {
+            Err(DaemonError::provider_refused(
+                "The security token included in the request is invalid",
+            ))
+        }
+    }
+    struct RefusingProvider;
+    impl CredentialProvider for RefusingProvider {
+        fn renewer(&self) -> Option<&dyn crate::providers::Renewer> {
+            Some(&Refusing)
+        }
+        fn mode_name(&self) -> &'static str {
+            "refusing"
+        }
+    }
+
+    /// A refused renewal with no valid cache keeps its class all the way to the lookup, so the
+    /// caller is told to stop rather than to retry.
+    #[tokio::test]
+    async fn a_refused_renewal_without_cache_is_refused_not_unavailable() {
+        let store = store_with_provider("keys", Box::new(RefusingProvider));
+        match store.get_credential(TEST_UID, "keys").await {
+            Lookup::Refused(cause) => {
+                assert!(cause.contains("security token"), "cause: {cause}");
+                assert_eq!(credsd_core::error::prefixes(&cause), 0, "cause: {cause}");
+            }
+            _ => panic!("expected Refused"),
         }
     }
 
@@ -1437,7 +1512,7 @@ mod tests {
             provider: Box<dyn CredentialProvider>,
             sts: &mockito::ServerGuard,
         ) -> CredentialStore {
-            store_with_provider("agent", provider).with_sts_endpoint(sts.url())
+            store_with_provider("agent", provider).with_sts_endpoint(Some(sts.url()))
         }
 
         async fn serve(store: &CredentialStore) -> Scoped {
