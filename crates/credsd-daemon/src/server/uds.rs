@@ -593,6 +593,8 @@ mod tests {
                 role_name: role.into(),
                 identity_type: Default::default(),
                 allowed_roles: Vec::new(),
+                remote: false,
+                callback_port: None,
             })
         };
 

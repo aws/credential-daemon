@@ -42,7 +42,9 @@ partition's Sign-In host, so that credsd works where `aws login` works.
 
 1.2. WHEN a region matches no partition in 1.1, THEN the system SHALL refuse to build the
      credential, with an error naming the region, and SHALL NOT fall back to the commercial
-     host.
+     host. The refusal SHALL reach the caller as `PROVIDER_REFUSED`, the code
+     `credential-retrieval-api` Requirement 8 AC 9 introduces: no retry changes the answer, and
+     the region is what the user changes.
 
 1.3. The Sign-In host SHALL be HTTPS, and its host name SHALL be the region followed by one
      of the sign-in domains in 1.1. No value a caller supplies SHALL change the domain or add

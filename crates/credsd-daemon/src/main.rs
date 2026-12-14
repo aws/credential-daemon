@@ -286,6 +286,8 @@ async fn cmd_serve(
     #[cfg(unix)]
     require_scoped_user(system)?;
 
+    credsd_core::user_agent::init(env!("CARGO_PKG_VERSION"), system);
+
     // Before the encryption key or any credential enters memory, and after logging is up
     // so the controls' own records land. A process-global, irreversible side effect
     // belongs at the entry point rather than inside `server::start`.

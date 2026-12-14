@@ -416,6 +416,9 @@ pub(crate) async fn caller_arn(
                 .read_timeout(std::time::Duration::from_secs(30))
                 .build(),
         );
+    if let Some(md) = crate::user_agent::framework_metadata() {
+        conf.push_framework_metadata(md);
+    }
     if let Some(endpoint) = endpoint {
         conf = conf.endpoint_url(endpoint);
     }
@@ -425,6 +428,39 @@ pub(crate) async fn caller_arn(
         .await
         .map_err(|e| sdk_failure("get_caller_identity", e))?;
     Ok(out.arn().unwrap_or_default().to_owned())
+}
+
+/// AWS credentials to name a Principal with, as the STS client takes them.
+pub use aws_sdk_sts::config::Credentials as StsCredentials;
+
+/// The Principal `creds` belong to, named by `sts:GetCallerIdentity` (`aws-identity-replace`
+/// Requirement 1.1). `None` when STS cannot say or names a caller [`parse_caller_arn`] refuses: the
+/// material is then stored with no record, and its next replace is gated (Requirement 1.2).
+pub async fn principal_of(
+    creds: StsCredentials,
+    region: &str,
+    endpoint: Option<&str>,
+) -> Option<Identity> {
+    // A key id the signer cannot carry names no one (a Roles Anywhere session's comes from an
+    // endpoint the caller chose).
+    if !crate::rpc::methods::signable_key_id(creds.access_key_id()) {
+        return None;
+    }
+    let named = async { parse_caller_arn(&caller_arn(creds, region, endpoint).await?) };
+    named
+        .await
+        .map_err(|e| warn!(error = %escape_log(&e.to_string()), "no Principal recorded for the new credential"))
+        .ok()
+}
+
+/// Seal `id` into `dir` as the credential's Identity_Record.
+pub fn seal_identity(
+    encryption: &EncryptionService,
+    dir: &std::path::Path,
+    id: &Identity,
+) -> Result<()> {
+    let json = Zeroizing::new(serde_json::to_vec(id)?);
+    encryption.seal_to_file(&dir.join(IDENTITY_FILE), &json)
 }
 
 /// Parse the ARN `sts:GetCallerIdentity` returns. Anything other than an assumed role, an IAM
@@ -552,20 +588,20 @@ impl AwsLoginProvider {
     ) -> Result<Self> {
         let region = config.region.as_str();
         if !valid_region(region) {
-            return Err(DaemonError::provider("invalid aws-login region"));
+            return Err(DaemonError::provider_refused("invalid aws-login region"));
         }
         // Checked here rather than at bootstrap so a hand-edited `credentials.toml` cannot reach
         // a login either: a remote flow binds no listener, so a port alongside it names a
         // redirect URI nothing will ever use, and silently dropping it would hide the mistake.
         if config.remote && config.callback_port.is_some() {
-            return Err(DaemonError::provider(
+            return Err(DaemonError::provider_refused(
                 "aws-login cannot set both callback_port and remote: a remote login binds no \
                  loopback listener",
             ));
         }
         // Safe to echo: `valid_region` above limits it to lowercase letters, digits, and '-'.
         let base_url = signin_base_url(region).ok_or_else(|| {
-            DaemonError::provider(format!(
+            DaemonError::provider_refused(format!(
                 "aws-login region '{region}' is not in a known AWS partition"
             ))
         })?;
@@ -592,10 +628,16 @@ impl AwsLoginProvider {
         );
         let arn = caller_arn(creds, &self.config.region, self.sts_endpoint.as_deref())
             .await
-            .map_err(|_| {
-                DaemonError::provider(
-                    "sign-in completed but STS could not confirm who signed in; nothing was saved",
-                )
+            .map_err(|e| {
+                let message = format!(
+                    "sign-in completed but STS could not confirm who signed in; nothing was \
+                     saved: {}",
+                    e.detail()
+                );
+                match e {
+                    DaemonError::ProviderRefused(_) => DaemonError::provider_refused(message),
+                    _ => DaemonError::provider(message),
+                }
             })?;
         parse_caller_arn(&arn)
     }
@@ -606,9 +648,7 @@ impl AwsLoginProvider {
         // refresh and offers re-login; the reverse leaves nothing to refresh with.
         self.persist_token(&signed.token)?;
         signed.dpop.seal(&self.encryption, &self.data_dir)?;
-        let json = Zeroizing::new(serde_json::to_vec(&signed.identity)?);
-        self.encryption
-            .seal_to_file(&self.data_dir.join(IDENTITY_FILE), &json)?;
+        seal_identity(&self.encryption, &self.data_dir, &signed.identity)?;
         info!(credential = %self.credential_name, arn = %escape_log(&signed.identity.arn), "aws login saved");
         Ok(())
     }
@@ -984,10 +1024,12 @@ mod tests {
 
     #[tokio::test]
     async fn the_identity_comes_from_sts_with_the_new_credentials() {
+        crate::user_agent::init_for_tests();
         let mut server = mockito::Server::new_async().await;
         let mock = server
             .mock("POST", "/")
             .match_body(mockito::Matcher::Regex("Action=GetCallerIdentity".into()))
+            .match_header("user-agent", crate::user_agent::marked_user_agent())
             .with_header("content-type", "text/xml")
             .with_body(CALLER_IDENTITY_XML)
             .create_async()
@@ -1020,6 +1062,60 @@ mod tests {
         assert!(provider.caller_identity(&signed.token).await.is_err());
         assert!(!dir.path().join(TOKEN_FILE).exists());
         assert!(!dir.path().join(IDENTITY_FILE).exists());
+    }
+
+    /// New material is named by the Principal STS reports, and by none when STS cannot say or
+    /// names one credsd cannot read (`aws-identity-replace` Requirement 1).
+    /// Exhaustive over what `GetCallerIdentity` can answer: a user, an assumed role, a refusal, a
+    /// server fault, garbage, and an ARN kind the comparison has nothing reliable to compare.
+    #[tokio::test]
+    async fn new_material_is_named_by_sts_or_not_at_all() {
+        let reply = |arn: &str| {
+            format!(
+                r#"<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>{arn}</Arn><UserId>U</UserId><Account>111111111111</Account></GetCallerIdentityResult><ResponseMetadata><RequestId>r</RequestId></ResponseMetadata></GetCallerIdentityResponse>"#
+            )
+        };
+        let denied = r#"<ErrorResponse><Error><Code>AccessDenied</Code><Message>no</Message></Error></ErrorResponse>"#;
+        let cases: [(u16, String, bool); 6] = [
+            (200, reply("arn:aws:iam::111111111111:user/ci"), true),
+            (
+                200,
+                reply("arn:aws:sts::111111111111:assumed-role/Deploy/s"),
+                true,
+            ),
+            (403, denied.to_owned(), false),
+            (500, denied.to_owned(), false),
+            (200, "not xml".to_owned(), false),
+            (
+                200,
+                reply("arn:aws:sts::111111111111:federated-user/bob"),
+                false,
+            ),
+        ];
+        for (status, body, recorded) in cases {
+            let mut server = mockito::Server::new_async().await;
+            let mock = server
+                .mock("POST", "/")
+                .match_body(mockito::Matcher::Regex("Action=GetCallerIdentity".into()))
+                .with_status(status.into())
+                .with_header("content-type", "text/xml")
+                .with_body(&body)
+                .expect_at_least(1)
+                .create_async()
+                .await;
+            let creds = StsCredentials::new("AKIDEXAMPLE", "secret", None, None, "test");
+            let got = principal_of(creds, "us-east-1", Some(&server.url())).await;
+            mock.assert_async().await;
+            assert_eq!(got.is_some(), recorded, "{status} {body}");
+        }
+        // A key id no HTTP header can carry is never sent: the signer would panic on it.
+        for akid in ["AKID\nX", "AKID\u{7f}", "AKID X", "AKIDé", ""] {
+            let creds = StsCredentials::new(akid, "secret", None, None, "test");
+            assert_eq!(
+                principal_of(creds, "us-east-1", Some("http://127.0.0.1:9")).await,
+                None
+            );
+        }
     }
 
     #[test]
@@ -1295,6 +1391,10 @@ mod tests {
             )
             .err()
             .unwrap_or_else(|| panic!("{region:?} was accepted"));
+            assert!(
+                matches!(error, DaemonError::ProviderRefused(_)),
+                "{region:?} is refused, not retryable: {error}"
+            );
             // Requirement 1.2: a well-formed region outside every partition is named, so the
             // user sees which value to fix. A malformed one is not echoed.
             if valid_region(region) {
@@ -1304,6 +1404,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A remote login binds no loopback listener, so a `callback_port` alongside it names a
+    /// redirect nothing will honour. The pair is refused, and no retry of it changes that.
+    #[test]
+    fn a_callback_port_alongside_remote_is_refused() {
+        let config = serde_json::from_value(serde_json::json!({
+            "region": "us-east-1",
+            "remote": true,
+            "callback_port": 50505,
+        }))
+        .unwrap();
+        let error = AwsLoginProvider::new(
+            "c".into(),
+            config,
+            test_encryption(),
+            PathBuf::from("/nonexistent"),
+        )
+        .err()
+        .expect("the pair is not accepted");
+        assert!(matches!(error, DaemonError::ProviderRefused(_)), "{error}");
+        assert!(
+            error.to_string().contains("callback_port") && error.to_string().contains("remote"),
+            "{error}"
+        );
     }
 
     proptest::proptest! {
@@ -1379,8 +1504,12 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let captured = Arc::new(std::sync::Mutex::new(None));
         let sink = Arc::clone(&captured);
+        crate::user_agent::init_for_tests();
         let mock = server
             .mock("POST", "/v1/token")
+            // An OAuth token endpoint rather than an AWS service API, so it keeps the fixed
+            // user agent the Sign-In flow is built around and the marker stays off it.
+            .match_header("user-agent", USER_AGENT)
             .with_body_from_request(move |req| {
                 let proof = req.header("DPoP").first().map(|v| v.to_str().unwrap().to_owned());
                 *sink.lock().unwrap() = Some((proof, req.body().unwrap().clone()));

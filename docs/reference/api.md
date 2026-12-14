@@ -99,7 +99,13 @@ daemon sends `notifications/progress` notifications (no `id`); `params.type` sel
 | `authorize_code` | `url` | Open it anywhere; respond with the code the IdP's confirmation page shows. No listener is bound, so this step has no out-of-band answer. Do not log the response — it carries an authorization code |
 | `select_account` | `accounts`: `[{id, name, email}]` | Respond with an account `id` |
 | `select_role` | `roles`: `[string]` | Respond with a role name |
+| `enter_account_id` | `reason`, `detail` | Identity Center would not list the accounts, so there is nothing to choose from. Respond with twelve digits; anything else is `VALIDATION_ERROR` with `data.reason` `malformed_step_answer` and the sign-in is over |
+| `enter_role_name` | `reason`, `account_id`, `detail` | Respond with a role name (1-64 of `A-Z a-z 0-9 + = , . @ _ -`). Sent after an answered `enter_account_id`, or alone when the account is settled and only the role listing failed. `account_id` is the account the role will be in and is always present |
 | `mfa_required` | `serial` | Respond with the MFA code |
+
+On both `enter_*` steps `reason` is `listing_refused` (Identity Center refused the listing) or
+`listing_unavailable` (throttled, unavailable, timed out, or unclassifiable), and `detail` carries
+Identity Center's own text where it gave one. Key on `reason`, never on `detail`.
 
 A client responds with a notification, not a request:
 
@@ -122,8 +128,10 @@ Every method that takes `request_id` treats it as an opaque correlation string.
 
 **Approval.** `credential/remove`, `credential/bootstrap` (when it would replace a credential, except an
 `aws-login` sign-in over an `aws-login` credential of the same region and identity type that signs
-in as the principal already recorded for it, or a repeat `aws-idc-sso` bootstrap that changes no
-stored setting), `credential/import` (when it would replace sealed material a removed credential
+in as the principal already recorded for it, an `aws-iam-user` or `aws-roles-anywhere`
+bootstrap that changes no stored setting and whose new material belongs to the principal already
+recorded for it, or a repeat `aws-idc-sso` bootstrap
+that changes no stored setting), `credential/import` (when it would replace sealed material a removed credential
 left behind), and `file/revalidate` (when a file has drifted, a file has been deleted, or the
 integrity record will not open) are gated. A gated call is not performed: it fails with
 `APPROVAL_REQUIRED`, whose `data.challenge` names a pending request, and the operation happens
@@ -137,7 +145,8 @@ approval](../presence.md).
 `config.toml` or `credentials.toml`, the daemon checks both files against their sealed snapshots
 and checks custody of the integrity record. So `credential/get`, `credential/bootstrap`,
 `credential/login`, `credential/import`, `credential/remove`, `credential/logout` and
-`credential/tag` can each fail with `CONFIG_DRIFTED`, `INTEGRITY_UNVERIFIABLE` or
+`credential/tag`, `credential/accounts` and `credential/roles` can each fail with
+`CONFIG_DRIFTED`, `INTEGRITY_UNVERIFIABLE` or
 `CUSTODY_BROKEN` before doing anything else. `request/approve` and `presence/revoke` check custody
 alone, and can fail with `CUSTODY_BROKEN`. The per-method `Errors:` lines below name only what is
 specific to the method.
@@ -184,8 +193,10 @@ from the credential's one sign-in. Name both or neither; one alone is `-32602`, 
 other source is `ROLE_SELECTION_UNSUPPORTED`. Without them the credential's stored account and role
 are served. A pair is served only if it is the stored one or in the credential's allowed list, set by
 `creds bootstrap aws-idc-sso --allow-role` and changed only by a re-bootstrap, which needs presence
-approval; any other pair is `ROLE_NOT_ALLOWED`. A listed role the user does not hold fails as
-`PROVIDER_UNAVAILABLE`.
+approval to add a pair; any other pair is `ROLE_NOT_ALLOWED`. A listed role the user does not hold is refused by
+Identity Center, and that refusal reaches the caller classified by the error code Identity Center
+returned: `PROVIDER_REFUSED` for a refusal of the request, and `REAUTH_REQUIRED` for one Identity
+Center reports as an invalid access token, whose remedy is a login.
 
 ```
 → {"jsonrpc":"2.0","id":1,"method":"credential/get","params":{"credential":"sso.acme","account_id":"111111111111","role_name":"ReadOnly"}}
@@ -207,7 +218,8 @@ sorted — and refuses it as `VALIDATION_ERROR` naming the check. A policy given
 
 Errors: `-32602`, `CREDENTIAL_NOT_FOUND`, `ENVIRONMENT_NOT_FOUND`, `REAUTH_REQUIRED`,
 `ROLE_NOT_ALLOWED`, `ROLE_SELECTION_UNSUPPORTED`, `VALIDATION_ERROR`, `SCOPE_DENIED`,
-`SCOPE_UNSUPPORTED_SOURCE`, `PROVIDER_UNAVAILABLE`, `CONFIG_INVALID`, `INTERNAL`.
+`SCOPE_UNSUPPORTED_SOURCE`, `PROVIDER_UNAVAILABLE`, `PROVIDER_REFUSED`, `CONFIG_INVALID`,
+`INTERNAL`.
 
 ### `credential/list`
 
@@ -295,6 +307,48 @@ Errors: `-32602` (bad name, a key in both `set` and `unset`, or a result that br
 above; nothing is written); `CREDENTIAL_NOT_FOUND` (unknown or unauthorized); `CONFIG_INVALID`
 (another entry in `credentials.toml` breaks the rules); `INTERNAL`.
 
+### `credential/accounts`, `credential/roles`
+
+List what one `aws-idc-sso` sign-in holds. *Strict.* One request, one response: no progress
+notifications and no selection to answer, so a client that lists first can pass the pair it chose
+into `credential/bootstrap` and skip that method's pickers. Neither result carries material.
+
+Ungated. The request's `claim` and `scope` and the credential's approval gates take no part, and
+verified presence is not required, since nothing is minted. Drift and custody apply as they do to
+every serve.
+
+Params: `credential` (required) for both; `account_id` (required, twelve ASCII digits) for
+`credential/roles`. It is required rather than optional so no request can present half a pair:
+listing the accounts and listing one account's roles are two operations, and one method that read
+its params to decide which to perform would be an overload.
+
+Result: `credential/accounts` gives `{ credential, accounts }`, each entry `{ id, name, email,
+servable }`. `credential/roles` gives `{ credential, account_id, roles }`, each entry `{ name,
+servable }`. `servable` is whether the credential would serve that pair today — its stored pair,
+or a pair in `allowed_roles` — so a client learns a pair needs an approval before offering it to a
+user rather than from the first `ROLE_NOT_ALLOWED`. An account is servable when either names the
+account. Widening what a credential serves is a `credential/bootstrap` with `allowed_roles`, which
+replaces the sign-in and is gated on verified presence.
+
+The sealed access token is renewed as an unattended renewal renews it, so a stale token costs a
+refresh rather than a browser. That renewal is the one behind `credential/get`: the same per-caller
+write lock, the same verification inside the hold, and the same budget, so a listing queued behind
+another writer gives up on that budget rather than parking the caller.
+
+Each result is unpaginated — every entry in one response, with no page, cursor, or limit param —
+and one that would not fit a protocol line is refused rather than emitted, since a client bounds
+the line it reads to the same limit and would read a longer one as a decode failure.
+
+Errors: `-32602` (a bad `credential`, or an absent or malformed `account_id`, named by field and
+rule and never by value); `CREDENTIAL_NOT_FOUND` (unknown or unauthorized, checked before the
+credential's source is read); `ROLE_SELECTION_UNSUPPORTED` (the credential's source is not
+`aws-idc-sso`, after that check); `REAUTH_REQUIRED` (the credential holds no sign-in, or Identity
+Center refuses the token the listing presents; `data.remediation` is `credential/login` for the
+credential); `PROVIDER_REFUSED` (Identity Center refuses the request, an unknown `account_id`
+included); `PROVIDER_UNAVAILABLE` (throttled, unavailable, timed out, or a failure in neither
+class); `INTERNAL` with `data.reason` `result_too_large` (the result does not fit one protocol
+line; nothing the request carried is wrong and a retry is no smaller).
+
 ### `boundary/set`
 
 Set a credential's boundary policy: every session served for it is narrowed by it. *Strict.*
@@ -349,7 +403,14 @@ reported it for the new credentials. With `name_prefix`, the name is the prefix 
 normalized as below. The kind is part of the name, so a role and a user of the same name get
 different credentials; the session is not, so signing in again as the same principal addresses the
 same credential. A sign-in whose identity STS cannot confirm
-saves nothing. Every other provider returns `{}`.
+saves nothing.
+
+An `aws_idc_sso` bootstrap reports `account_id` and `role_name`: the account and role the sign-in
+is stored with, whatever resolved them — the request, the credential's stored pair, a selection the
+client answered, or a value it supplied to a failed listing. A sign-in needing no selection (a
+single account, a single role, or a re-authentication) reports the pair the same way, so a client
+never has to ask for what its own call stored. The two ride beside `identity` and `boundary` in one
+result object rather than replacing them, so a bootstrap that also set a boundary reports both.
 
 Replacing an existing `aws_login` credential is ungated only when the region, the identity type,
 and the signed-in principal (partition, account, kind, and role or user name) all match what is
@@ -359,11 +420,17 @@ re-run that signs in as a third one, or finds a different one recorded, is chall
 credential with no readable recorded identity is gated too.
 
 Bootstrapping an existing `aws-idc-sso` credential is ungated when `start_url`, `sso_region`,
-`identity_type`, `account_id`, `role_name`, and `allowed_roles` all match what is stored: that is
-a re-authentication, and only the sign-in is replaced. Omitted fields keep the stored values, and
-no `select_account` or `select_role` prompt runs, so a sign-in needs no client selection. An
-`allowed_roles` of `[]` is not the same as an absent one: it clears the allowed list, which is a
-change. Any other value returns `APPROVAL_REQUIRED`, and the challenge names each changed field
+`identity_type`, `account_id`, and `role_name` all match what is stored and `allowed_roles` names
+no pair the credential does not already serve: that is
+a re-authentication, and only the sign-in is replaced. `remote` and `callback_port` take no part
+in that comparison: they decide how the sign-in runs, not what it signs in to. Omitted fields keep the stored values, and
+no `select_account` or `select_role` prompt runs, so a sign-in needs no client selection. The pair
+the credential is served for is dropped from `allowed_roles` as the request is read and is never
+stored in it, so a client that sends that pair back — as one deriving the list from the profiles an
+earlier sign-in created does — is not asked to approve what the credential already serves. An
+`allowed_roles` of `[]` is not the same as an absent one: it clears the allowed list, which narrows
+what the credential serves and stays ungated. A list naming a pair the credential does not serve
+returns `APPROVAL_REQUIRED`, as does any other changed field, and the challenge names each changed field
 with its old and new value, plus the stored account, role, and allowed pairs it keeps when
 `start_url` or `sso_region` changes. Whether the credential still holds a session makes no
 difference — an expired one, or one `credential/logout` ended, is the same credential.
@@ -373,7 +440,7 @@ credential. Absent keeps the credential's existing value (`human` for a new one)
 
 | `provider.type` | Required | Optional |
 |---|---|---|
-| `aws_idc_sso` | `start_url`, `sso_region` | `account_id` and `role_name` (both or neither), `allowed_roles` (array of `{account_id, role_name}`) |
+| `aws_idc_sso` | `start_url`, `sso_region` | `account_id` and `role_name` (both or neither), `allowed_roles` (array of `{account_id, role_name}`), `remote`, `callback_port` |
 | `aws_iam_user` | `access_key_id`, `secret_access_key`, `region` | `duration_seconds`, `mfa_serial` |
 | `aws_roles_anywhere` | `trust_anchor_arn`, `profile_arn`, `role_arn`, `cert_der`, `key_der`, `key_tag` | `chain_der` (array), `region`, `duration_seconds`, `role_session_name`, `endpoint_url` |
 | `aws_web_identity` | `authorization_endpoint`, `token_endpoint`, `client_id`, `role_arn`, `region` | `scopes` (default `["openid"]`), `duration_seconds`, `role_session_name`, `callback_port` |
@@ -388,7 +455,26 @@ Notes:
 - `aws_idc_sso` takes `account_id` and `role_name` both or neither; one without the other is
   `-32602`, refused before any sign-in. It prompts with `select_account` and `select_role` unless
   both are given, or the credential already exists and keeps its stored pair; a single account or
-  role is chosen without a prompt.
+  role is chosen without a prompt. When Identity Center will not list the accounts or roles, the
+  sign-in is not failed: it asks for whatever the listing left unresolved. A failed account
+  listing asks `enter_account_id` then `enter_role_name`; a failed role listing asks
+  `enter_role_name` alone, since the account is already settled and that settled account is the
+  one the sign-in is stored with. Either way the `enter_role_name` step names the account the role
+  will be in. A client that answers neither leaves the sign-in to fail, which
+  is what the failed listing did on its own. `credential/login` reaches neither step: it resolves
+  the pair from the stored entry and never lists.
+- `aws_idc_sso` signs in with authorization code and PKCE unless `remote` is `true`: the daemon
+  binds `127.0.0.1` (on `callback_port` when given, else an ephemeral port) and sends
+  `authorize_url`; the browser must run on the same machine. `remote: true` runs the device-code
+  flow and sends `device_code`. Both are taken from each request, never kept from the stored
+  credential, so a bootstrap that omits them returns to authorization code on an ephemeral port.
+  `remote` with `callback_port` is `-32602`. The daemon never switches flows after a failure.
+  Failures a client may add a remedy for carry `data.reason`: `"auth_code_refused"`
+  (`PROVIDER_REFUSED`; Identity Center refused the authorization-code registration, and
+  `remote` is the alternative) and `"redirect_timeout"` (`AUTH_TIMEOUT`; no redirect within 300
+  seconds, as when the browser is on another device). The authorization URL carries the `state`
+  the listener admits a code by, so a client should not log it or pass it to another process's
+  argument list.
 - `aws_roles_anywhere`: `cert_der`, `key_der`, and `chain_der` are base64 DER; `key_tag` is
   `PKCS8`, `RSA`, or `EC`.
 - `aws_web_identity` and `jwt_bearer` endpoints must be `https://` with no userinfo. `scopes` always
@@ -396,7 +482,7 @@ Notes:
   even though the credential was saved.
 - `aws_login`: `region` is the Sign-In region. `callback_port` and `remote` are mutually exclusive —
   a remote login binds no loopback listener and the user carries the authorization code back by
-  hand. Sending both is `PROVIDER_UNAVAILABLE`, not `-32602`: the provider refuses the pair, and
+  hand. Sending both is `PROVIDER_REFUSED`, not `-32602`: the provider refuses the pair, and
   `callback_port` is checked as a param only for its range. The client id is one of Sign-In's two
   fixed devtools clients, picked by `remote`, and it fixes the redirect shape with it — so there is
   no `client_id` knob.
@@ -407,15 +493,27 @@ Notes:
   `jwt_bearer` for a credential a feature build stored, but a default daemon cannot serve it — the
   store logs a warning and registers no provider for it.
 
-Result: `{}`.
+Result: one object whose every field is optional — `credential`, `identity`, `boundary`,
+`account_id`, `role_name` — rather than one of several exclusive shapes: a bootstrap that sets a
+boundary on an `aws_idc_sso` credential reports the boundary and the pair together. `credential` is
+present whenever any other field is, and a bootstrap with nothing to report gives `{}`.
 
 Errors: `APPROVAL_REQUIRED` (gated; see [Approval](#methods)); `-32602` (bad params, unknown
-`provider.type`, empty secret, bad `identity_type`, `callback_port` out of range, undecodable
+`provider.type`, empty secret, bad `identity_type`, `callback_port` out of range, `aws_idc_sso`
+`callback_port` with `remote`, undecodable
 DER); `CREDENTIAL_NOT_FOUND` (unauthorized); `AUTH_TIMEOUT`; `AUTH_CANCELLED`;
-`PROVIDER_UNAVAILABLE` (flow already in flight, no accounts or roles, seal or federation
-failure, provider feature not compiled into this build); `REAUTH_REQUIRED` (`aws_web_identity`
-saved but cannot federate; no `remediation`); `APPROVAL_REFUSED` (an approved re-send whose
-records could not be read); `INTERNAL`.
+`PROVIDER_UNAVAILABLE` (flow already in flight, no accounts or roles, seal failure, a federation
+or sign-in failure a retry may clear, provider feature not compiled into this build);
+`PROVIDER_REFUSED` (the sign-in was refused: a start URL the instance does not serve, a region in
+no AWS partition, a role or trust policy that denies it); `REAUTH_REQUIRED` (`aws_web_identity`
+saved but cannot federate, with no `remediation`; or an `aws_idc_sso` sign-in whose access token
+Identity Center refused when it listed accounts or roles, which stores nothing and carries
+`data.credential` with a `data.remediation` of a new bootstrap, since the entry a login would
+address need not exist); `APPROVAL_REFUSED` (an approved re-send whose
+records could not be read); `VALIDATION_ERROR` (a boundary policy the daemon refuses, or an
+`enter_account_id` or `enter_role_name` answer that is not a valid account id or role name, with
+`data.reason` `malformed_step_answer`);
+`INTERNAL`.
 
 ### `credential/bootstrap/respond`
 
@@ -435,7 +533,7 @@ one, bootstrap the credential with the new values, which is gated (see
 
 | Source (`credentials.toml` type) | Behavior |
 |---|---|
-| `aws-idc-sso` | Renews unattended if it can, else `device_code` |
+| `aws-idc-sso` | Renews unattended if it can, else `authorize_url`, or `device_code` when the credential is `remote`. An unattended renewal that fails for any reason but a spent, expired, or revoked sign-in fails the login (`PROVIDER_UNAVAILABLE`) rather than asking for a browser. A stored entry with both `remote` and `callback_port` is `CONFIG_INVALID` |
 | `aws-iam-user` with `mfa_serial` | `mfa_required` |
 | `aws-web-identity` | `authorize_url` |
 | `aws-login` | `authorize_url`, or `authorize_code` when the credential is `remote` (Sign-In re-login). Saved only when it signs in as the principal recorded for the credential; any other one is `IDENTITY_MISMATCH` with nothing saved, naming the gated `credential/bootstrap` as the way to change it |
@@ -447,7 +545,7 @@ Result: `{}`.
 Errors: `CREDENTIAL_NOT_FOUND` (unauthorized, or unknown credential; one message), `-32602`,
 `AUTH_TIMEOUT`, `AUTH_CANCELLED`, `IDENTITY_MISMATCH` (an `aws-login` sign-in as another
 principal, or one whose credential has no readable recorded identity), `PROVIDER_UNAVAILABLE`,
-`INTERNAL`.
+`PROVIDER_REFUSED` (the sign-in was refused — for an MFA key, a code AWS rejected), `INTERNAL`.
 
 ### `credential/import`
 
@@ -464,8 +562,8 @@ environment. A client importing several profiles makes one call per profile. Not
 | `dry_run` | bool | default `false`; decides and writes nothing |
 
 Result: `{credential, status, reason?}` with `status` one of `imported`, `skipped`,
-`would_import`, `would_skip`. An invalid or existing name is a skip with a `reason`, not an
-error.
+`would_import`, `would_skip`. An invalid or existing name, or an `access_key_id` that is not
+printable ASCII without spaces, is a skip with a `reason`, not an error.
 
 Errors: `APPROVAL_REQUIRED` (gated; see [Approval](#methods)); `-32602` (empty
 `secret_access_key`, bad `identity_type`), `CREDENTIAL_NOT_FOUND` (unauthorized), `INTERNAL`.
@@ -617,12 +715,13 @@ Numeric codes describe the message. Every domain failure is `-32000` with `data.
 |---|---|---|
 | `CREDENTIAL_NOT_FOUND` | A credential request missed: no such credential, or the caller is not authorized. One message for every cause, indistinguishable by design | Bootstrap the credential |
 | `ENVIRONMENT_NOT_FOUND` | A request by `environment` missed: no such environment, or the caller is not authorized. One message for every cause, indistinguishable by design | Bootstrap a credential of that name |
-| `REAUTH_REQUIRED` | No valid session | From `credential/get`: `data.credential` and `data.remediation`, the command `creds login --credential <name>` |
+| `REAUTH_REQUIRED` | No valid session | From `credential/get`: `data.credential` and `data.remediation`, the command `creds login --credential <name>`. Read `data.remediation`: a `credential/bootstrap` whose Identity Center listing was refused names a new bootstrap instead, because it stored nothing to log in to |
 | `WRONG_CREDENTIAL_TYPE` | Material of a kind the projection cannot use. Reserved: no method sends it today, and a client that recognizes it keeps working against a daemon that starts to | Use a credential of the right kind |
 | `ROLE_NOT_ALLOWED` | `credential/get` named an account and role that is neither the credential's stored pair nor in its allowed list | Re-bootstrap the credential with `--allow-role` for that pair |
-| `ROLE_SELECTION_UNSUPPORTED` | `credential/get` named an account and role for a credential whose source is not `aws-idc-sso` | Drop `account_id` and `role_name`, or address an `aws-idc-sso` credential |
-| `PROVIDER_UNAVAILABLE` | Upstream or provider failure, or a flow already in flight | Retry; the message says what failed |
-| `INTERNAL` | Daemon-side failure (config, storage, encryption, I/O) | See the daemon log |
+| `ROLE_SELECTION_UNSUPPORTED` | `credential/get` named an account and role for a credential whose source is not `aws-idc-sso`, or `credential/accounts`/`credential/roles` addressed one: a source with no sign-in holds no accounts and no roles | Drop `account_id` and `role_name`, or address an `aws-idc-sso` credential |
+| `PROVIDER_UNAVAILABLE` | Every provider or upstream failure that is not a refusal an AWS SDK call named: throttling, a 5xx, an unreachable endpoint, a flow already in flight, a sign-in the daemon will not start (a source with no interactive login, a provider feature left out of this build, the credential quota), and a sign-in that resolved no accounts or roles. A source that does not answer through an AWS SDK client is unclassified and lands here whatever its failure was, permanent ones included — `roles-anywhere` (an expired certificate, a `CreateSession` AWS refused) and the OAuth sources (`invalid_scope`, `unauthorized_client`, and `invalid_grant` on an initial exchange; on a refresh, `invalid_grant`, `invalid_token` and `expired_token` are `REAUTH_REQUIRED`, and `invalid_client` always is) are the sources that do so today | Read the message: retry what it names as transient, otherwise change what it names |
+| `PROVIDER_REFUSED` | A provider or upstream service refused what was presented: a start URL its Identity Center instance does not serve, a key pair AWS does not recognize, an MFA code it rejects, a region in no AWS partition. The same request cannot succeed. A refusal the upstream reports as an invalid or revoked credential of its own is `REAUTH_REQUIRED` instead, since the remedy is a login | Do not retry; the message says what to change |
+| `INTERNAL` | Daemon-side failure (config, storage, encryption, I/O) with no action for the caller. `data.reason` names it where there is one: `result_too_large` for a listing whose result does not fit one protocol line | See the daemon log |
 | `AUTH_TIMEOUT` | Sign-in or selection not completed in time | Run the flow again |
 | `AUTH_CANCELLED` | The client closed the connection during a flow | Run the flow again |
 | `IDENTITY_MISMATCH` | `credential/login` for an `aws-login` credential signed in as a principal other than the one it records, or the credential has no readable recorded identity. Nothing was saved | `creds bootstrap --credential <name>` with its `aws-login` provider, which asks for approval |
@@ -630,7 +729,7 @@ Numeric codes describe the message. Every domain failure is `-32000` with `data.
 | `APPROVAL_REFUSED` | `request/approve` did not satisfy the request. `data.reason` is `not_satisfied` (no signature, and the connection is not uid 0), `signature_invalid`, `no_presence_key`, `privileged_only`, or `base_state_changed`. Every reason but `base_state_changed` leaves the request pending | `data.remediation` |
 | `REQUEST_NOT_FOUND` | No such pending request, one that expired or was discarded, or another uid's on a connection whose uid is not 0. Indistinguishable by design | Re-run the original command |
 | `CONFIG_DRIFTED` | The caller's `config.toml` or `credentials.toml` no longer matches its sealed snapshot. Credential operations are blocked, as is every write to either file; the message names the credential or the file | Read the contents, then `creds revalidate` |
-| `CONFIG_INVALID` | `config.toml` or `credentials.toml` parses but does not validate, for example a tag key that breaks the rules. The message names the credential and key, never a value. Nothing is served or listed | Fix the file, then `creds revalidate` |
+| `CONFIG_INVALID` | `config.toml` or `credentials.toml` parses but does not validate, for example a tag key that breaks the rules. The message names the credential and key, never a value. Nothing is served or listed. Also: an `aws-iam-user` credential's stored access key ID cannot be signed; only requests for that credential fail, others are served, and the message names it | Fix the file, then `creds revalidate`. For a stored key ID, `creds bootstrap --credential <name>` |
 | `INTEGRITY_UNVERIFIABLE` | The caller's integrity record will not open, so neither file can be checked | `creds revalidate`; its approval shows both files in full and replaces the record |
 | `CUSTODY_BROKEN` | Ownership or modes on the integrity record or the enrolled-key registry are wrong. Nothing they govern is served, written, or approved | None. An operator restores ownership and modes and restarts the daemon; a client that retries or re-prompts loops |
 | `VALIDATION_ERROR` | A param was well formed but its content failed a check, such as a policy that repeats a key. `data.reason` names the check (`not_json`, `not_an_object`, `duplicate_key`, `invalid_character`, `too_large`, or STS's `malformed`, `packed_too_large`). Nothing was done | `data.remediation` |

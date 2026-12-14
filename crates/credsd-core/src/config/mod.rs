@@ -62,9 +62,8 @@ impl IdentityType {
     }
 }
 
-/// `PartialEq` is the gate's definition of a repeat `aws-idc-sso` bootstrap
-/// (`credential-retrieval-api` Req 17 AC 11): every stored setting equal, so a field added here
-/// joins the comparison rather than being silently exempt from it.
+/// `==` compares every field. The gate compares [`SsoConfig::is_reauth_of`], which ignores
+/// `remote` and `callback_port` and holds `allowed_roles` only where it grows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SsoConfig {
     pub start_url: String,
@@ -79,6 +78,45 @@ pub struct SsoConfig {
     /// is presence-gated over an existing credential (`presence-gated-operations` Req 1.7).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_roles: Vec<RolePair>,
+    /// Sign in with the device-code flow instead of authorization code (`aws-idc-sso-sign-in`
+    /// Requirement 1). For a host whose browser is somewhere else, such as one reached over SSH.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote: bool,
+    /// Fixed loopback port for the authorization-code redirect. Omit for ephemeral. Never stored
+    /// beside `remote = true`, whose flow binds no listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_port: Option<u16>,
+}
+
+impl SsoConfig {
+    /// The gate's definition of a repeat `aws-idc-sso` bootstrap (`credential-retrieval-api`
+    /// Req 17 AC 11): `self` is what the bootstrap would store and `stored` what the credential
+    /// records, equal in every setting except how the sign-in reaches Identity Center
+    /// (`aws-idc-sso-sign-in` Requirement 1.8) and `allowed_roles`, which gates only where it
+    /// grows — a list of pairs the credential already serves takes nothing new, so the comparison
+    /// is a subset rather than an equality and reads in one direction only. The destructure names
+    /// every field, so one added to `SsoConfig` does not compile here until someone decides which
+    /// side of the gate it is on.
+    pub fn is_reauth_of(&self, stored: &Self) -> bool {
+        let Self {
+            start_url,
+            sso_region,
+            account_id,
+            role_name,
+            identity_type,
+            allowed_roles,
+            remote: _,
+            callback_port: _,
+        } = self;
+        *start_url == stored.start_url
+            && *sso_region == stored.sso_region
+            && *account_id == stored.account_id
+            && *role_name == stored.role_name
+            && *identity_type == stored.identity_type
+            && allowed_roles
+                .iter()
+                .all(|pair| stored.allowed_roles.contains(pair))
+    }
 }
 
 /// One Identity Center account and permission-set role of a sign-in. Validated on deserialize, so
@@ -140,7 +178,7 @@ fn role_name<'de, D: serde::Deserializer<'de>>(
 /// cannot supply unattended. Such a source is renewable only from the session `credsd login`
 /// persists: the daemon serves that until it expires, then reports `ReauthRequired`. Without
 /// `mfa_serial` the stored key re-mints unattended as before.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IamUserConfig {
     pub region: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -356,7 +394,7 @@ fn https_endpoint_opt<'de, D: serde::Deserializer<'de>>(
 /// the PEMs and stores the private key encrypted (`ra_key.enc`) via [`EncryptionService`], the
 /// same at-rest protection SSO/IAM-user secrets get — hardware-bound whenever the storage backend
 /// is keychain/credential-manager/tpm. The key is decrypted in memory only at renew time.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RolesAnywhereConfig {
     pub trust_anchor_arn: String,
     pub profile_arn: String,
@@ -1458,6 +1496,8 @@ region = "us-west-2"
                                 role_name: "AdminRole".to_string(),
                                 identity_type: IdentityType::Human,
                                 allowed_roles: Vec::new(),
+                                remote: false,
+                                callback_port: None,
                             }),
                         )
                     }),
@@ -1475,6 +1515,8 @@ region = "us-west-2"
                 role_name: "AdminRole".to_string(),
                 identity_type,
                 allowed_roles: Vec::new(),
+                remote: false,
+                callback_port: None,
             }),
         )]
         .into_iter()

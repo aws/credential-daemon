@@ -21,9 +21,10 @@ The `.pkg` has three responsibilities and no others:
 
 1. Place the bundle and the client in a location the customer chose.
 2. Make `credsd` and `creds` reachable from a terminal opened after the install.
-3. Register the user-scoped launchd service for the account installing.
+3. Register the user-scoped launchd service for the account installing, writing the
+   service definition that registration loads (Requirement 9).
 
-The third is bounded by what a user-scoped service is. Its LaunchAgent, socket, data
+The third is bounded by what a user-scoped service is. Its running instance, socket, data
 directory and keychain item belong to one uid, so an install registers it for one
 account — the one in front of the machine — and for no one else. On a shared install,
 every further account runs `credsd install --user` once itself. With no account logged
@@ -349,8 +350,13 @@ rather than elided.)
      access (Requirement 5), register the user-scoped service for exactly one account
      (4.3), and SHALL make no other change to the system.
 
-4.2. A `.pkg` install SHALL NOT write a launchd service definition anywhere other than
-     the `~/Library/LaunchAgents` of the single account named in 4.3.
+4.2. A `.pkg` install SHALL write exactly one launchd service definition and SHALL register
+     it for exactly the one account named in 4.3. A shared install writes the root-owned
+     definition of Requirement 9 at `/Library/LaunchAgents/<label>.plist`. A private install
+     writes the per-account definition of 9.9, without root.
+     (AMENDED 2026-11-09: previously required the definition to live in the registering
+     account's `~/Library/LaunchAgents`, which that account can rewrite. Requirement 9 moves
+     it to a root-owned location.)
 
 4.3. The account a `.pkg` install registers the service for SHALL be the account
      running the install when that is not root, and the console user otherwise. A `.pkg`
@@ -370,13 +376,16 @@ rather than elided.)
 
 4.5. A `.pkg` install SHALL NOT copy the daemon out of its bundle.
 
-4.6. A `.pkg` install SHALL NOT write a plist to `/Library/LaunchAgents`. That location
-     serves software an administrator installs once for every login session, and its use
-     would mean one registration configuring every account — which the user-scoped posture
-     in 4.1 rules out. It is also not expressible for this service: a single shared plist
-     holds one literal socket path, so every account's daemon would be directed at the same
-     socket. On macOS 13 and later `SMAppService` supersedes the location entirely. Managed
-     fleet deployment is unspecified, and is where this would be revisited.
+4.6. A `.pkg` install SHALL NOT write any plist to `/Library/LaunchAgents` other than the
+     shared definition of Requirement 9. A shared install SHALL NOT write a per-account
+     definition to any `~/Library/LaunchAgents`; a private install writes only its own (9.9).
+     (AMENDED 2026-11-09: previously forbade `/Library/LaunchAgents` outright, for two
+     reasons: one registration would configure every account, and a shared plist holds one
+     literal socket path. Requirement 9 answers both: the shared definition carries no
+     per-account value, socket included (9.2), and runs nothing persistent in an account
+     that has not registered (9.4). A per-account definition is writable by the account it
+     serves, so any process that account runs could change the daemon's program, arguments
+     and environment; that is the exposure this amendment closes.)
 
 4.7. A `.pkg` install SHALL succeed with no account logged in at the screen, so
      that an unattended or pre-login deployment places files rather than failing. In that
@@ -402,8 +411,8 @@ rather than elided.)
       Any future `.pkg` offering a second scope reinstates the prompt.
 
 4.11. Rationale for 4.3 and 4.4, normative: a user-scoped service is per-uid in every
-      component — agent, socket, data directory, keychain item — so there is no "register
-      for everyone". Two of the steps need the target account's session rather than its
+      component — running instance, socket, data directory, keychain item — so there is no
+      "register for everyone". The shared definition of Requirement 9 holds none of these. Two of the steps need the target account's session rather than its
       uid: `launchctl load` resolves against `gui/<uid>`, and the master-key mint needs an
       unlocked Data Protection keybag. Assuming the uid alone (`sudo -u`) satisfies
       neither, and is the failure that reads as a successful install.
@@ -577,6 +586,9 @@ to run something unprotected.
      (ADDED 2026-10-27: `sudo credsd install --user` was accepted — the user-scoped branch
      returned before the root check that follows it — and wrote a LaunchAgent into
      `/var/root/Library/LaunchAgents`.)
+     (AMENDED 2026-11-09: 7.7 governs the per-account step of Requirement 9.6, which never
+     runs as root. Writing or removing the shared definition is a separate step that requires
+     root (9.5), `credsd install --user-definition` and `credsd uninstall --user-definition`.)
 
 ### Requirement 8: Verifiable properties of the built artifact
 
@@ -598,13 +610,18 @@ the `.pkg` is built, so that a regression is caught before a customer installs i
 8.5. The build SHALL fail when either destination named in 1.1 is absent from the
      built package's enabled destinations.
 
-8.6. The build SHALL fail when the package's scripts do not register the user-scoped
-     service, do not enter the console user's session to do it, or reference
-     `/Library/LaunchAgents` or `/Library/LaunchDaemons`.
+8.6. The build SHALL fail when the package's scripts do not write the shared definition of
+     Requirement 9 on a shared install, do not register the user-scoped service, do not
+     enter the console user's session to do it, or reference `/Library/LaunchDaemons`. The
+     scripts write a per-account `Library/LaunchAgents` path only through
+     `credsd install --user` in a private install (9.9).
      (AMENDED 2026-10-30, with Requirement 4: the check previously asserted the absence
      of `launchctl`, `credsd install` and `/dev/console`. Those are now how 4.3 and 4.4
      are satisfied, so the check asserts their presence and keeps only the one location
      constraint 4.6 still forbids.)
+     (AMENDED 2026-11-09, with Requirement 9: the scripts write exactly one plist,
+     `/Library/LaunchAgents/<label>.plist`, through `credsd install --user-definition`, and
+     reference no `/Library/LaunchDaemons` path and no per-account definition.)
 
 8.7. Each check in 8.1–8.6 and 8.8–8.10 SHALL read the built package rather than the inputs
      that produced it, so that a tool ignoring its configuration is still caught.
@@ -624,6 +641,79 @@ the `.pkg` is built, so that a regression is caught before a customer installs i
       agree with each other. The declaration is checked against the binaries rather
       than against a literal, so widening it for a universal build needs no new check.
       (ADDED 2026-11-10, with 1.7.)
+
+### Requirement 9: The user-scoped service definition is owned by root
+
+**User story:** As a customer, I want the definition that starts my credsd service to be
+out of reach of the programs I run, so that a process running as me cannot change what the
+service executes or where it reads its keys.
+
+(ADDED 2026-11-09. A per-account definition in `~/Library/LaunchAgents` is a
+file the account itself can rewrite. Any process running as that account can repoint
+`ProgramArguments` at another executable, add arguments, or set `CREDSD_DATA_DIR`, and the
+change takes effect at the next login with no prompt. The service then runs whatever the
+rewritten definition names, as the customer.)
+
+#### Acceptance Criteria
+
+9.1. WHEN the daemon path meets 9.3 (a shared install does) THEN the user-scoped service
+     SHALL be defined by one plist at
+     `/Library/LaunchAgents/<label>.plist`, owned by `root:wheel` with mode `0644`. No
+     process without root SHALL be able to change it.
+
+9.2. The definition SHALL hold no value specific to an account: no home directory, data
+     directory, socket path, or user name. It SHALL name the daemon by absolute path and
+     pass an argument that selects the user scope. The daemon running in that scope SHALL
+     derive its data directory and socket from the account's home as the user database
+     records it, SHALL ignore `$HOME`, `CREDSD_DATA_DIR` and `CREDSD_SOCKET` in its
+     environment (any process as the account can set them with `launchctl setenv`), and
+     SHALL bind its socket itself at mode `0600`. The definition SHALL carry no `Sockets` entry, because a
+     shared definition cannot name a per-account path. Registration (9.6) SHALL derive the
+     home the same way, so the keystore it initializes is the one the service reads. WHEN a
+     data-dir override in effect for `credsd install --user` names a directory other than
+     the one registration derives, registration SHALL refuse, naming both directories, and
+     SHALL initialize no keystore.
+
+9.3. The daemon path the definition names SHALL be owned by root, with every ancestor
+     directory owned by root and not writable by any other account except as 6.3 admits.
+     The install SHALL refuse to write the definition otherwise, naming the path. A root-owned definition that names a
+     user-writable executable protects nothing.
+
+9.4. The definition SHALL load only in graphical login sessions
+     (`LimitLoadToSessionType` `Aqua`). In an account with no initialized keystore, the
+     daemon SHALL exit with status 0 without binding a socket, so launchd does not restart
+     it and an account that never registered runs nothing that persists. Under the
+     user-scope argument of 9.2 the daemon SHALL NOT perform first-serve initialization
+     (`storage-backend-per-home` 1.1, 1.3): it writes no `config.toml` and mints no key.
+     A manual `serve` keeps that initialization; the argument is what tells the two apart.
+
+9.5. Writing, replacing, or removing the definition SHALL require root. The install SHALL
+     refuse to replace an existing definition that is not owned by root, because such a
+     file was not written by this install and may have been placed to be adopted. The
+     daemon SHALL keep running without root in every account.
+
+9.6. Registration for an account SHALL stay a per-account step. Once the definition exists,
+     an account registers without root: registration initializes that account's keystore inside its login session (Requirement 4.4) and
+     loads the shared definition into that account's `gui/<uid>` domain. The `.pkg` writes
+     the definition as root and then registers the console user as today (4.3). A second
+     account registers itself, without root, once the definition exists.
+
+9.7. Removing one account's registration SHALL stop that account's instance and leave the
+     shared definition and every other account's instance in place. Removing the
+     definition SHALL require root, SHALL stop the instance in every logged-in account, and
+     SHALL leave every account's data directory and keystore untouched.
+
+9.8. Linux has no user-scoped install (a Linux daemon runs only as the system service), so
+     this requirement is macOS only.
+
+9.9. WHEN the daemon path does not meet 9.3 (a private install, or any daemon path the
+     account owns, such as `~/Applications` or `~/.cargo/bin`) THEN `credsd install --user`
+     SHALL write a per-account definition to the registering account's
+     `~/Library/LaunchAgents`, without root, and 9.1–9.7 SHALL NOT apply. The choice
+     follows from the daemon path, not a flag. The install SHALL state in its warning,
+     and a private install in its conclusion pane (4.9), that the account can change what
+     this service runs. No path without root keeps 9's protection: the account owns the
+     executable, so a root-owned definition naming it would protect nothing (9.3).
 
 ## Dependencies
 

@@ -63,6 +63,7 @@ fn get_rolesanywhere_env() -> Option<SignRequestInput> {
         role_session_name: None,
         cert_chain_path: None,
         endpoint_url,
+        user_agent: None,
     })
 }
 

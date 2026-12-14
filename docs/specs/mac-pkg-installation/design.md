@@ -59,7 +59,7 @@ Three cases this cannot cover, and does not try to:
 |---|---|
 | No console user (login window, `sudo installer` over ssh) | No session exists to register into. Files are placed, the install succeeds (Req 4.7), and the command is reported. |
 | A setup or system account owns the console (`_mbsetupuser` during Automated Device Enrollment, `root`, `loginwindow`) | Treated as no console user, by name rather than by uid. The account is not a customer and in the enrollment case does not outlive Setup Assistant, so registering there would strand the agent and the key. |
-| Other accounts on a shared install | Per-uid by construction; Req 4.6 records why one shared `/Library/LaunchAgents` plist cannot substitute. Each runs the command once. |
+| Other accounts on a shared install | Per-uid by construction. The shared definition (Decision 8) is already in place; each account registers once with the command, without root. |
 | Fast user switching | The console user is the active one. The others are the row above. |
 
 The cost is accepted deliberately. The script resolves the console user and executes as
@@ -71,6 +71,65 @@ script cannot answer it, and an installd-run script has no terminal, so registra
 `--skip-security-warning`. The warning's content moves to the final installer pane, which
 states the posture the customer now has. This is a real reduction in the consent surface: a
 pane that is read after the fact in place of a typed `yes` before the act.
+
+### 8. The service definition is shared and root-owned (Requirement 9)
+
+A per-account plist sits in a directory the account owns. That is the whole problem: the
+customer's own programs can rewrite it, and launchd will run whatever it names at the next
+login. Moving the definition to `/Library/LaunchAgents` puts it under root without moving
+the service out of the account. launchd still starts one instance per login session, as
+that session's user.
+
+The two reasons 4.6 gave for not doing this are answered by what the definition leaves out:
+
+- **One literal socket path.** The definition has no `Sockets` entry and no
+  `CREDSD_SOCKET` or `CREDSD_DATA_DIR`. It passes the scope as an argument, and the daemon
+  computes both paths from the account's home in the user database, not from `$HOME` or
+  `CREDSD_*`, which `launchctl setenv` lets the account change (9.2). The cost is losing
+  socket activation for the user scope: the agent starts at login (`RunAtLoad`) rather than
+  on first connection.
+- **One registration configures every account.** The definition only loads in graphical
+  sessions, and an account with no keystore exits 0 at once, so launchd leaves it stopped.
+  An account opts in by registering (9.6), exactly as before.
+
+The definition is only as trustworthy as the executable it names, so 9.3 requires a
+root-owned daemon path with root-owned ancestors. A shared install's bundle path meets this
+(Requirement 2.5 makes the bundle `0755`, installed by root). A private install's bundle,
+and any daemon path the account owns (a source build in `~/.cargo/bin`, a per-user AWS CLI
+install), does not, so it keeps the per-account definition in `~/Library/LaunchAgents`
+with no root (9.9). That is no weaker than its executable: the account can already replace
+what runs.
+
+Command shape (decided 2026-11-09):
+
+| Step | Who | Command |
+|---|---|---|
+| Write the definition | root, once per machine | `.pkg` postinstall, or `sudo credsd install --user-definition` for a source build |
+| Register an account | that account, no root | `credsd install --user` (initializes the keystore, loads into `gui/<uid>`) |
+| Remove an account | that account | `credsd uninstall --user` |
+| Remove the definition | root | `sudo credsd uninstall --user-definition` |
+
+For a daemon path meeting 9.3, `credsd install --user` refuses, naming the root command,
+when the definition is absent or not root-owned.
+
+Overlaps to resolve when implementing: the master-key-slot-per-home change and the SDK
+default socket change both edit the user-scope renderer in `install.rs`. With no `Sockets`
+entry, the SDK companion socket for the user scope is bound by the daemon itself, which
+the manual-serve path already does.
+
+Open questions:
+
+1. A per-account definition left in `~/Library/LaunchAgents` by an earlier install would
+   start a second instance. Pre-launch, the recommendation is to document removing it, not
+   to detect it.
+2. `SMAppService` registers an agent from a plist inside the app bundle, which is
+   root-owned and needs no write to `/Library/LaunchAgents`. It is the platform's
+   supported path on macOS 13 and later, but it needs the ServiceManagement framework and
+   makes the app, not the customer, the registering party (see Out of scope). Worth
+   revisiting if the bundle grows a GUI.
+3. A credsd shipped inside a per-user AWS CLI install has a user-owned path, so it gets
+   the per-account posture of 9.9. Whether that is acceptable, or that install needs a
+   root step to reach Requirement 9, is open with the AWS CLI team.
 
 ### 2. Relative install location, not one component package per destination
 
@@ -305,13 +364,18 @@ postinstall as uid 0                         postinstall as the invoking custome
 /usr/local/bin/{creds,credsd}                ~/.local/bin/{creds,credsd}
         │                                              │
         ▼                                              ▼
-launchctl asuser <console_uid>               credsd install --user
-  sudo -H -u <console_user>                    (already the right account)
-  credsd install --user
+credsd install --user-definition             credsd install --user
+  → /Library/LaunchAgents/<label>.plist        (already the right account)
+    (root:wheel 0644)                            → ~/Library/LaunchAgents/<label>.plist
+        │                                              │
+        ▼                                              │
+launchctl asuser <console_uid>                         │
+  sudo -H -u <console_user>                            │
+  credsd install --user                                │
         │                                              │
         └──────────────────┬───────────────────────────┘
                            ▼
-        ~/Library/LaunchAgents/com.amazon.aws.credsd.daemon.plist
+        loaded into gui/<uid>
         ProgramArguments[0] = <destination>/Credsd.app/Contents/MacOS/credsd
 ```
 
@@ -333,14 +397,15 @@ structure.
 Reads the install destination, verifies the bundle, establishes `PATH` access —
 symlinks when running as root, a marked startup-file block otherwise — and then
 registers the user-scoped service. Reports a skipped mechanism or a shadowing entry
-without failing; bundle verification is the one fatal step (5.12). Requirement 8.6
-asserts the registration is present in the built package and that no shared
-`/Library/LaunchAgents` plist is written.
+without failing; bundle verification is the one fatal step (5.12). On a shared install
+it first writes the shared definition with `credsd install --user-definition`. Requirement
+8.6 asserts both are present in the built package.
 
 ### 3. Install arm (`crates/credsd-daemon/src/install.rs`)
 
 Invoked by the installer, and by any further account on a shared machine. Writes the
-per-user LaunchAgent and carries the ancestor trust check from Decision 7. The install
+shared definition as root (`--user-definition`), loads it for an account (`--user`), or
+for a daemon path the account owns writes the per-account definition (9.9). Carries the ancestor trust check from Decision 7. The install
 destination is invisible to it: it sees only the daemon path it resolved, which is why one
 arm serves both install shapes and every account on a shared machine. Its root refusal
 (Req 7.7) is what forces the installer's session re-entry rather than a plain `sudo -u`.
@@ -358,7 +423,7 @@ the other accounts on a shared install.
    installed bundle changes it.
 2. Both commands resolve by name in a login shell started after the install, or the
    install reported why not.
-3. No launchd service definition exists anywhere as a result of an install.
+3. An install writes exactly one launchd service definition (4.2).
 4. An install succeeds with no account logged in at the screen.
 5. A `PATH` entry the installer created points into the install destination; an
    entry it did not create is untouched.
@@ -368,8 +433,9 @@ the other accounts on a shared install.
    owned by a third account, at both destinations and on both platforms.
 8. The service definition names the in-bundle daemon path, not a `PATH` symlink,
    whichever account created it.
-9. No install writes a service definition outside one account's own
-   `~/Library/LaunchAgents`.
+9. A shared install's definition is `/Library/LaunchAgents/<label>.plist`, `root:wheel
+   0644`, holding no per-account value. Only a daemon path the account owns gets a
+   definition in that account's `~/Library/LaunchAgents` (9.9).
 
 ## Error Handling
 
@@ -395,9 +461,9 @@ access, symlink creation, shell-rc update — are non-fatal once the payload is 
 Expand the built product archive and assert: the payload contains both binaries and
 the `bin/credsd` symlink; the component carries no relocate element; the bill of
 materials records the bundle at `0755`; both install destinations are enabled;
-the scripts register the user-scoped service and re-enter the console user's session
-to do it, and reference neither `/Library/LaunchAgents` nor
-`/Library/LaunchDaemons`; the packaged daemon's `--version` reports exactly
+the scripts write the shared definition through `credsd install --user-definition`,
+register the user-scoped service and re-enter the console user's session to do it, and
+reference no `/Library/LaunchDaemons` path (8.6); the packaged daemon's `--version` reports exactly
 `data-protection-keychain` as its storage backends (8.8); and the host architectures the
 distribution script declares are read back from the expanded package and compared against
 `lipo -archs` of the two packaged binaries (8.10). `build.yml`
@@ -406,9 +472,10 @@ asserts the same `--version` line on the CI binary the signed bundle is built fr
 ### Install-time, per UX shape
 
 For UX-3 and UX-4: assert the bundle's resulting path, that both commands resolve in
-a freshly started login shell, that the console user's
-`~/Library/LaunchAgents/com.amazon.aws.credsd.daemon.plist` exists and names the
-in-bundle daemon, and that nothing appeared under `/Library/LaunchAgents` or
+a freshly started login shell, and that the definition names the in-bundle daemon: for
+UX-3, `/Library/LaunchAgents/com.amazon.aws.credsd.daemon.plist` is `root:wheel 0644` and
+no per-account plist exists; for UX-4, the account's
+`~/Library/LaunchAgents/com.amazon.aws.credsd.daemon.plist` exists. Neither writes under
 `/Library/LaunchDaemons`. UX-4 runs without root. Repeat UX-3 with no console user and
 assert the install succeeds with no agent written.
 

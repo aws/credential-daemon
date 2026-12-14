@@ -259,13 +259,22 @@ pub enum Decision {
     Skip(String),
 }
 
-/// Decide a single profile's fate: skip an invalid name, a profile with no region (an empty
+/// Decide a single profile's fate: skip an invalid name, an access key ID no request header can
+/// carry, a profile with no region (an empty
 /// `region` means none was named or passed), or one that already exists (import is additive,
 /// never a clobber), otherwise import. Pure — the daemon reuses it under its write lock so the
 /// skip reasons are defined in one place.
-pub fn decide(name: &str, region: &str, existing: &credentials::CredentialSources) -> Decision {
+pub fn decide(
+    name: &str,
+    access_key_id: &str,
+    region: &str,
+    existing: &credentials::CredentialSources,
+) -> Decision {
     if let Err(e) = credentials::validate_name(name) {
         return Decision::Skip(e.to_string());
+    }
+    if !crate::rpc::methods::signable_key_id(access_key_id) {
+        return Decision::Skip(crate::rpc::methods::KEY_ID_RULE.to_string());
     }
     if region.is_empty() {
         return Decision::Skip(
@@ -598,15 +607,15 @@ aws_access_key_id = AKIAIOSFODNN7EXAMPLE
         existing.insert("taken".to_string(), CredentialSource::Unsupported);
 
         assert!(matches!(
-            decide("fresh", "us-east-1", &existing),
+            decide("fresh", "AKIAEXAMPLE", "us-east-1", &existing),
             Decision::Import
         ));
         assert!(matches!(
-            decide("taken", "us-east-1", &existing),
+            decide("taken", "AKIAEXAMPLE", "us-east-1", &existing),
             Decision::Skip(_)
         ));
         assert!(matches!(
-            decide("../etc", "us-east-1", &existing),
+            decide("../etc", "AKIAEXAMPLE", "us-east-1", &existing),
             Decision::Skip(_)
         ));
     }
@@ -614,7 +623,7 @@ aws_access_key_id = AKIAIOSFODNN7EXAMPLE
     #[test]
     fn decide_skips_a_profile_with_no_region_and_names_the_flag() {
         let existing = credentials::CredentialSources::new();
-        match decide("fresh", "", &existing) {
+        match decide("fresh", "AKIAEXAMPLE", "", &existing) {
             Decision::Skip(reason) => assert!(reason.contains("--region"), "{reason}"),
             Decision::Import => panic!("a profile with no region must not import"),
         }

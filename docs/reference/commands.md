@@ -51,6 +51,7 @@ creds bootstrap (--credential <NAME> | --name-prefix <PREFIX>) [<PROVIDER> <PROV
 | `--name-prefix <PREFIX>` | name, at most 32 characters | `aws-login` only. Name the credential after the account, role, and session that sign in, under this prefix. Conflicts with `--credential`/`--name`. |
 | `--tag <KEY=VALUE>` | tag, repeatable | Tags for the credential, before or after the provider. Given, they replace the credential's tags; omitted, a replaced credential keeps its tags. Needs a provider. See [creds tag](#creds-tag). |
 | `--boundary-policy <POLICY>` | inline JSON, `file://<path>`, `fileb://<path>` | A [boundary policy](#creds-boundary) for the credential, before or after the provider. AWS session credentials only. The document is checked before the sign-in starts and tried with AWS after it; if AWS refuses it, nothing is stored. Omitted, a replaced credential keeps its boundary; a bootstrap never removes one. Naming a different boundary from the stored one needs approval, as any replace does. Needs a provider. |
+| `--no-browser` | flag | Print the verification URL and code instead of opening a browser, before or after the provider. Only a device-code sign-in opens one; no other flow does, so there the flag changes nothing. |
 
 With no provider, re-authenticates an existing credential from its saved configuration, as
 `creds login` does. Names are 1–64 characters of
@@ -59,9 +60,28 @@ letters, digits, `.`, `_`, `-`, do not start with `.`, and are not `default`.
 `--identity-type` on a provider sets the credential's [identity type](configuration.md#identity-types):
 `human`, `automation`, or `agent`.
 
+For `aws-iam-user` and `aws-roles-anywhere`, credsd records the account and the IAM user or role STS
+reports for the new material when it stores the credential. Running the same bootstrap again with
+new material for that same user or role, such as a rotated access key or a renewed certificate,
+needs no approval. A different user or role, any changed setting, or a credential with no recorded
+user or role needs approval, as any replace does. When STS cannot be reached or does not answer,
+credsd treats the new material as belonging to someone else: a replace needs one approval, and a
+first store still succeeds, without a record, so its next replace needs approval. credsd waits up
+to 30 seconds for STS to answer, so a bootstrap with STS unreachable can take that long to finish.
+
 ### creds bootstrap aws-idc-sso
 
-AWS IAM Identity Center. Runs the device-code flow in a browser.
+AWS IAM Identity Center. Two flows, picked by `--remote`:
+
+- Authorization code with PKCE (default). The daemon listens on a loopback port of this machine,
+  and `creds` prints a URL to open in a browser here. The sign-in redirects back to that port, so it
+  only works with a browser on the same machine. `creds` prints the URL rather than opening it,
+  because a browser launcher would put it in an argument list other local users can read.
+- Device code (`--remote`). `creds` shows a URL and a short code; approve them from a browser on
+  any device. For a host reached over SSH, or one with no browser.
+
+The choice is recorded, so `creds login` runs the same flow. A re-bootstrap without `--remote`
+returns the credential to the default; changing only the flow needs no approval.
 
 | Flag | Value | Meaning |
 |---|---|---|
@@ -72,6 +92,8 @@ AWS IAM Identity Center. Runs the device-code flow in a browser.
 | `--identity-type <TYPE>` | identity type | Omitted over an existing credential: its stored tier is kept. `human` for a new credential. |
 | `--allow-role <ACCOUNT_ID:ROLE_NAME>` | pair | Repeatable. Another account and role of the sign-in that `creds get --account --role` may fetch. Without any, a new credential serves only its account and role; a re-bootstrap keeps the stored list. Over an existing credential, listing any replaces the stored list. Conflicts with `--clear-allowed-roles`. |
 | `--clear-allowed-roles` | flag | Leave only the stored account and role allowed. Conflicts with `--allow-role`. |
+| `--callback-port <PORT>` | 1024–65535 | Fixed loopback port for the redirect, for a firewall that allows only a known port. Default: ephemeral. Conflicts with `--remote`. |
+| `--remote` | flag | Sign in with a device code instead of a redirect to this machine. Recorded, so `creds login` reuses it. |
 
 Over an existing credential, naming neither flag keeps the stored list, `--allow-role` replaces
 it, and `--clear-allowed-roles` empties it. Either change needs approval.
@@ -234,6 +256,7 @@ session). Runs the interactive flow the source needs and stores the result.
 | Flag | Value | Meaning |
 |---|---|---|
 | `--credential <NAME>`, `--name <NAME>` | name | Required. The credential to re-authenticate. |
+| `--no-browser` | flag | Print the verification URL and code instead of opening a browser. Only a device-code sign-in opens one; no other flow does, so there the flag changes nothing. |
 
 For an `aws-login` credential, the sign-in is kept only when it is the account and role the
 credential already records. Signing in as another one is refused with nothing saved: that is a

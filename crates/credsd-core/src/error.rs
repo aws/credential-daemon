@@ -29,8 +29,20 @@ pub enum DaemonError {
     #[error("{ENCRYPTION}: {0}")]
     Encryption(String),
 
+    /// A provider failure a retry can clear: throttling, a 5xx, an unreachable endpoint.
     #[error("{PROVIDER}: {0}")]
     Provider(String),
+
+    /// A provider or upstream service refused what was presented, which no retry changes. Same
+    /// category prefix as [`DaemonError::Provider`]; the variant and the wire code carry the
+    /// difference, not the prose.
+    #[error("{PROVIDER}: {0}")]
+    ProviderRefused(String),
+
+    /// A stored setting the daemon refuses to act on, which no retry clears and only the user can
+    /// correct. The daemon sends it as `CONFIG_INVALID`.
+    #[error("{CONFIG}: {0}")]
+    ConfigInvalid(String),
 
     #[error("credentials expired")]
     CredentialsExpired,
@@ -57,6 +69,11 @@ pub enum DaemonError {
     /// A failure the daemon returned, carried exactly as the daemon worded it.
     #[error("{0}")]
     Remote(String),
+
+    /// A failed sign-in the daemon tagged with a `data.reason`, so a client can add a remedy keyed
+    /// on the reason rather than on the message text. Displays as the message alone.
+    #[error("{message}")]
+    SignInFailed { message: String, reason: String },
 
     /// A gated operation was not performed and waits on this challenge. Its own variant so a
     /// caller can satisfy it and retry rather than report a failure.
@@ -114,6 +131,8 @@ impl DaemonError {
             | Self::Storage(m)
             | Self::Encryption(m)
             | Self::Provider(m)
+            | Self::ProviderRefused(m)
+            | Self::ConfigInvalid(m)
             | Self::ReauthRequired(m) => m.clone(),
             Self::Io(e) => e.to_string(),
             Self::Json(e) => e.to_string(),
@@ -127,6 +146,10 @@ impl DaemonError {
 
     pub fn provider(msg: impl Into<String>) -> Self {
         Self::Provider(msg.into())
+    }
+
+    pub fn provider_refused(msg: impl Into<String>) -> Self {
+        Self::ProviderRefused(msg.into())
     }
 
     /// A daemon reply's message, shown exactly as the daemon worded it.
@@ -226,12 +249,13 @@ mod tests {
     use proptest::prelude::*;
 
     /// The constructors call sites use to build a category error from a message.
-    fn categories() -> [fn(String) -> DaemonError; 5] {
+    fn categories() -> [fn(String) -> DaemonError; 6] {
         [
             DaemonError::Config,
             DaemonError::Storage,
             DaemonError::Encryption,
             DaemonError::Provider,
+            DaemonError::ProviderRefused,
             DaemonError::ReauthRequired,
         ]
     }
@@ -248,7 +272,7 @@ mod tests {
         #[test]
         fn nesting_through_detail_renders_one_prefix(
             root in plain_message(),
-            chain in prop::collection::vec((0usize..5, plain_message()), 0..5),
+            chain in prop::collection::vec((0usize..6, plain_message()), 0..5),
         ) {
             let make = categories();
             let mut err = DaemonError::Encryption(root);
@@ -265,7 +289,7 @@ mod tests {
         /// `detail` is the message alone.
         #[test]
         fn detail_is_the_message_without_its_prefix(
-            variant in 0usize..5,
+            variant in 0usize..6,
             message in plain_message(),
         ) {
             prop_assert_eq!(categories()[variant](message.clone()).detail(), message);

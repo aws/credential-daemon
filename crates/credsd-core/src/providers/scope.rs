@@ -128,6 +128,9 @@ pub async fn apply(
                 .read_timeout(Duration::from_secs(30))
                 .build(),
         );
+    if let Some(md) = crate::user_agent::framework_metadata() {
+        conf.push_framework_metadata(md);
+    }
     if let Some(endpoint) = target.endpoint {
         conf = conf.endpoint_url(endpoint);
     }
@@ -191,14 +194,7 @@ fn classify(
         Some("InvalidSubjectCredentials" | "ExpiredToken" | "InvalidClientTokenId") => {
             Failure::InvalidSession
         }
-        Some(
-            "Throttling"
-            | "ThrottlingException"
-            | "RequestLimitExceeded"
-            | "ServiceUnavailable"
-            | "InternalFailure"
-            | "InternalError",
-        ) => Failure::Unavailable,
+        Some(code) if super::transient_code(code) => Failure::Unavailable,
         _ if status >= 500 => Failure::Unavailable,
         // No STS error code: the SDK could not read what came back, so STS refused nothing.
         None => Failure::Unavailable,
@@ -287,6 +283,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_layer_sends_the_normal_form_and_description_and_no_duration() {
+        crate::user_agent::init_for_tests();
         let mut server = mockito::Server::new_async().await;
         let policy = policy();
         let mock = server
@@ -299,6 +296,7 @@ mod tests {
                     description(Layer::Boundary, "agent-ro", &policy),
                 ),
             ]))
+            .match_header("user-agent", crate::user_agent::marked_user_agent())
             .with_header("content-type", "text/xml")
             .with_body(scoped_xml(1))
             .create_async()

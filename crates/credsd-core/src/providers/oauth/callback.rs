@@ -8,12 +8,21 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use crate::error::{DaemonError, Result};
 
 /// The interactive callback times out if the user never completes the browser flow.
 pub const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The detail of the error [`CallbackServer::wait`] returns when no redirect arrived in time, so a
+/// caller that reports a timeout differently can tell it from every other failure.
+pub const TIMED_OUT: &str = "OAuth login timed out waiting for the browser redirect (5 minutes)";
+
+/// How long one connection may take to deliver its request. The accept loop is single-threaded, so
+/// this is also how long one peer can keep a real redirect waiting in the backlog.
+const READ_WINDOW: Duration = Duration::from_secs(5);
 
 /// Port range accepted for a fixed callback port. Ports below `MIN` require root to
 /// bind; the daemon runs unprivileged, so they always fail at bind time. `MAX` is the
@@ -70,17 +79,38 @@ impl CallbackServer {
 
         loop {
             if Instant::now() >= deadline {
-                return Err(DaemonError::provider(
-                    "OAuth login timed out waiting for the browser redirect (5 minutes)",
-                ));
+                return Err(DaemonError::provider(TIMED_OUT));
             }
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
                     stream.set_nonblocking(false)?;
-                    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-                    let mut buf = [0u8; 8192];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let request = String::from_utf8_lossy(buf.get(..n).unwrap_or_default());
+                    stream.set_read_timeout(Some(READ_WINDOW))?;
+                    stream.set_write_timeout(Some(READ_WINDOW))?;
+                    // Until the headers end, not once: a request that arrives in several segments
+                    // would otherwise be parsed from a prefix, match no state, and be discarded
+                    // for good, leaving the login to wait out the whole deadline.
+                    //
+                    // Bounded per connection rather than by `deadline`: the read timeout is per
+                    // read, so a peer that dribbles a byte at a time renews it indefinitely.
+                    let read_until = Instant::now()
+                        .checked_add(READ_WINDOW)
+                        .map_or(deadline, |until| until.min(deadline));
+                    let mut received: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while received.len() < 8192 && Instant::now() < read_until {
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                            Ok(got) => {
+                                received.extend_from_slice(chunk.get(..got).unwrap_or_default());
+                                if received.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&received);
 
                     let callback = parse_callback(&request);
                     // Only a matching `state` proves the redirect is ours, so nothing else may
@@ -212,11 +242,59 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+const LOGIN_PAGE: &str = include_str!("login.html");
+
+/// Served before the token exchange, so upstream's promise of usable credentials would be false,
+/// and its script reflected the `error` query parameter into a page we serve.
+static LOGIN_PAGE_OK: LazyLock<String> = LazyLock::new(|| {
+    LOGIN_PAGE
+        .replace(
+            concat!(
+                "Your credentials have been shared successfully and can be used until your session expires. You can\n",
+                "                    now close this tab.",
+            ),
+            "credsd received your sign-in. You can close this tab and return to the terminal.",
+        )
+        .replace(
+            r#"    <script>
+        window.onload = () => {
+            const params = new URLSearchParams(window.location.search);
+            const error = params.get('error');
+
+            if (error) {
+                document.getElementById('success-message').classList.add('hidden');
+                document.getElementById('error-message').classList.remove('hidden');
+                document.getElementById('error-text').innerText = error;
+            }
+        };
+    </script>
+"#,
+            "",
+        )
+        .replace(
+            r#"The authentication redirect failed with the following error: <span id="error-text"></span>"#,
+            "credsd could not complete the sign-in. Return to the terminal.",
+        )
+});
+
+/// With the script gone, this body is the only thing that reveals the error panel.
+static LOGIN_PAGE_FAILED: LazyLock<String> = LazyLock::new(|| {
+    LOGIN_PAGE_OK
+        .replace(
+            r#"<div id="success-message" class="success-content">"#,
+            r#"<div id="success-message" class="success-content hidden">"#,
+        )
+        .replace(
+            r#"<div id="error-message" class="error-content hidden">"#,
+            r#"<div id="error-message" class="error-content">"#,
+        )
+});
+
 fn respond(stream: &mut std::net::TcpStream, ok: bool) -> std::io::Result<()> {
-    let body = if ok {
-        "<html><body><h2>credsd: login complete</h2><p>credsd (the local AWS credential daemon) received your sign-in. You can close this tab and return to the terminal.</p></body></html>"
+    let body: &str = if ok {
+        &LOGIN_PAGE_OK
     } else {
-        "<html><body><h2>credsd: login failed</h2><p>credsd (the local AWS credential daemon) could not validate the redirect. Return to the terminal.</p></body></html>"
+        &LOGIN_PAGE_FAILED
     };
     let status = if ok { "200 OK" } else { "400 Bad Request" };
     write!(
@@ -369,6 +447,119 @@ mod tests {
         assert_eq!(waiter.join().expect("join").expect("wait").as_str(), "good");
     }
 
+    /// A request split across TCP segments must be read whole. One read can land on a prefix
+    /// carrying no query at all, and an unmatched request is answered and discarded for good, so
+    /// reading once loses the redirect and the login waits out the full deadline.
+    #[test]
+    fn a_redirect_split_across_segments_is_read_whole() {
+        use std::io::Write as _;
+
+        let server = CallbackServer::bind().expect("bind");
+        let port = server.listener.local_addr().expect("addr").port();
+        let waiter = std::thread::spawn(move || server.wait("s", Duration::from_secs(10)));
+
+        let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        conn.write_all(b"GET /callback").expect("write head");
+        conn.flush().expect("flush");
+        std::thread::sleep(Duration::from_millis(300));
+        conn.write_all(b"?code=good&state=s HTTP/1.1\r\n\r\n")
+            .expect("write tail");
+        drop(conn);
+
+        assert_eq!(waiter.join().expect("join").expect("wait").as_str(), "good");
+    }
+
+    /// A peer that dribbles bytes and never sends the header terminator must not hold the wait
+    /// past its deadline. The read timeout is per read, so without a deadline check in the read
+    /// loop each byte buys another 5 seconds and one connection can outlast the whole login.
+    #[test]
+    fn a_dribbling_peer_does_not_hold_the_wait_past_its_deadline() {
+        let server = CallbackServer::bind().expect("bind");
+        let port = server.listener.local_addr().expect("addr").port();
+        let waiter = std::thread::spawn(move || server.wait("s", Duration::from_secs(1)));
+
+        let dribbler = std::thread::spawn(move || {
+            let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            for _ in 0..40 {
+                if conn.write_all(b"x").is_err() || conn.flush().is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+
+        let started = Instant::now();
+        let err = waiter
+            .join()
+            .expect("join")
+            .expect_err("a request without its terminator must time out")
+            .to_string();
+        let waited = started.elapsed();
+        let _ = dribbler.join();
+
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            waited < Duration::from_secs(3),
+            "the wait held for {waited:?} on a 1s deadline"
+        );
+    }
+
+    /// The accept loop is single-threaded, so one peer that never finishes its request must not
+    /// starve the real redirect queued behind it. Bounding the read by the login deadline is not
+    /// enough: the deadline is minutes away, and a dribbler renews the per-read timeout for as
+    /// long as it keeps writing.
+    #[test]
+    fn a_dribbling_peer_does_not_starve_the_redirect_behind_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let server = CallbackServer::bind().expect("bind");
+        let port = server.listener.local_addr().expect("addr").port();
+        let waiter =
+            std::thread::spawn(move || server.wait("the-real-state", Duration::from_secs(30)));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let dribbler = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+                while !stop.load(Ordering::Relaxed) {
+                    if conn.write_all(b"x").is_err() || conn.flush().is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            })
+        };
+
+        // Queued behind the dribbler, so it is only read once that connection is let go.
+        std::thread::sleep(Duration::from_millis(500));
+        let mut real = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        write!(
+            real,
+            "GET /callback?code=good&state=the-real-state HTTP/1.1\r\n\r\n"
+        )
+        .expect("write");
+        drop(real);
+
+        let started = Instant::now();
+        let got = waiter.join().expect("join");
+        let waited = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        let _ = dribbler.join();
+
+        assert_eq!(
+            got.expect("the queued redirect must still be served")
+                .as_str(),
+            "good",
+            "the dribbler starved the redirect behind it after {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(15),
+            "the redirect waited {waited:?} behind one unfinished request"
+        );
+    }
+
     /// A matching state with an `error` is ours and is final — it must report the AS's reason
     /// rather than waiting out the deadline and blaming the browser.
     #[test]
@@ -401,6 +592,43 @@ mod tests {
         assert!(state_matches("abc", "abc"));
         assert!(!state_matches("abc", "abd"));
         assert!(!state_matches("abc", "ab"));
+    }
+
+    /// These three pin every substitution: a `str::replace` that matches nothing no-ops, so an
+    /// upstream re-vendor that moved the markup would otherwise pass silently.
+    #[test]
+    fn failure_page_shows_the_error_panel_only() {
+        let page = &*LOGIN_PAGE_FAILED;
+        assert!(page.contains(r#"<div id="success-message" class="success-content hidden">"#));
+        assert!(page.contains(r#"<div id="error-message" class="error-content">"#));
+        assert!(!page.contains(r#"class="error-content hidden""#));
+        assert!(LOGIN_PAGE_OK.contains(r#"class="error-content hidden""#));
+    }
+
+    #[test]
+    fn neither_page_dangles_upstreams_error_prefix() {
+        for page in [&*LOGIN_PAGE_OK, &*LOGIN_PAGE_FAILED] {
+            assert!(page.contains("credsd could not complete the sign-in. Return to the terminal."));
+            assert!(!page.contains("following error:"));
+        }
+    }
+
+    #[test]
+    fn neither_page_promises_credentials() {
+        for page in [&*LOGIN_PAGE_OK, &*LOGIN_PAGE_FAILED] {
+            assert!(page.contains(
+                "credsd received your sign-in. You can close this tab and return to the terminal."
+            ));
+            assert!(!page.contains("have been shared successfully"));
+        }
+    }
+
+    #[test]
+    fn neither_page_carries_a_script() {
+        for page in [&*LOGIN_PAGE_OK, &*LOGIN_PAGE_FAILED] {
+            assert!(!page.contains("<script"));
+            assert!(!page.contains("getElementById"));
+        }
     }
 
     #[test]

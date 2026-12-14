@@ -14,30 +14,103 @@ pub mod static_secret;
 
 use crate::credentials::Credentials;
 use crate::error::{DaemonError, Result};
+use crate::log::escape_log;
 use async_trait::async_trait;
+use tracing::debug;
 
-/// An SDK failure as a record must name it: the service's own message where there is one, and
-/// otherwise the error's source chain, which is the only place a failure with no service error —
-/// an unreachable endpoint, a timeout, a response that would not parse — says what it was. A fixed
-/// fallback string made all of those read as the operation name, so an unreachable STS and a
-/// missing assignment audited identically, which `credential-retrieval-api` Req 17's "audited with
-/// its reason" forbids.
+/// An SDK failure as a record must name it: the service's own message where there is one, its
+/// error code where it sent no message, and otherwise the operation, what the SDK called the
+/// failure, and the cause at the end of the error's source chain — without that last part a DNS
+/// failure, a refused connection, a TLS failure and a rejecting proxy all read "dispatch failure".
+/// The full chain goes to the debug log rather than into the message.
 ///
 /// Here rather than in one provider because the STS call the `aws-login` sign-in check and the
 /// Identity Center audit lookup share is worded through it from both.
-pub(crate) fn sdk_failure<E, R>(
+///
+/// A service that answered with a refusal gets [`DaemonError::ProviderRefused`]; everything else —
+/// throttling, a 5xx, an unreachable endpoint, a response that would not parse — stays retryable.
+pub(crate) fn sdk_failure<E>(
     operation: &str,
-    e: aws_sdk_sts::error::SdkError<E, R>,
+    e: aws_sdk_sts::error::SdkError<E, aws_sdk_sts::config::http::HttpResponse>,
 ) -> DaemonError
 where
     E: aws_sdk_sts::error::ProvideErrorMetadata + std::error::Error + 'static,
-    R: std::fmt::Debug,
 {
-    use aws_sdk_sts::error::DisplayErrorContext;
-    match e.as_service_error().and_then(|service| service.message()) {
-        Some(message) => DaemonError::provider(message),
-        None => DaemonError::provider(format!("{operation} failed: {}", DisplayErrorContext(&e))),
+    use aws_sdk_sts::error::{DisplayErrorContext, SdkError};
+    let service = match &e {
+        SdkError::ServiceError(context) => Some((context.err(), context.raw().status().as_u16())),
+        _ => None,
+    };
+    let refused = match service {
+        // A 5xx is the service failing and a 429 is throttling, whatever the error was named.
+        Some((service, status)) => {
+            status < 500
+                && status != 429
+                && service.code().is_some_and(|code| !transient_code(code))
+        }
+        None => false,
+    };
+    let message = match service {
+        Some((service, _)) => match (service.message(), service.code()) {
+            (Some(message), _) => message.to_owned(),
+            (None, Some(code)) => format!("{operation} failed: {code}"),
+            (None, None) => format!("{operation} failed: {e}"),
+        },
+        None => {
+            debug!(operation, chain = %escape_log(DisplayErrorContext(&e)), "AWS SDK call failed");
+            let mut cause: &dyn std::error::Error = &e;
+            while let Some(next) = cause.source() {
+                cause = next;
+            }
+            format!("{operation} failed: {e}: {cause}")
+        }
+    };
+    if refused {
+        DaemonError::provider_refused(message)
+    } else {
+        DaemonError::provider(message)
     }
+}
+
+/// Whether an AWS error code means "the same call can succeed later".
+///
+/// The throttling and transient codes of `aws_runtime::retries::classifiers`, which is what the
+/// SDK itself retries on, plus the per-operation additions STS makes and the server-fault
+/// spellings the services use. Every other code is a refusal.
+///
+/// `InvalidIdentityToken` and `ExpiredTokenException` are here because the remedy AWS documents
+/// for them is a fresh identity token and another attempt, which is what the next renewal does on
+/// its own.
+pub(crate) fn transient_code(code: &str) -> bool {
+    matches!(
+        code,
+        "Throttling"
+            | "ThrottlingException"
+            | "ThrottledException"
+            | "RequestThrottled"
+            | "RequestThrottledException"
+            | "TooManyRequestsException"
+            | "ProvisionedThroughputExceededException"
+            | "TransactionInProgressException"
+            | "RequestLimitExceeded"
+            | "BandwidthLimitExceeded"
+            | "LimitExceededException"
+            | "PriorRequestNotComplete"
+            | "EC2ThrottledException"
+            | "SlowDown"
+            | "SlowDownException"
+            | "RequestTimeout"
+            | "RequestTimeoutException"
+            | "IDPCommunicationError"
+            | "InvalidIdentityToken"
+            | "ExpiredTokenException"
+            | "ServiceUnavailable"
+            | "ServiceFailure"
+            | "InternalFailure"
+            | "InternalError"
+            | "InternalServerError"
+            | "InternalServerException"
+    )
 }
 
 /// A credential source and its renewal capability.
@@ -131,32 +204,147 @@ impl ReauthInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_sdk_sts::config::http::HttpResponse;
     use aws_sdk_sts::error::{ConnectorError, ErrorMetadata, SdkError};
+    use aws_smithy_types::body::SdkBody;
 
-    /// `credential-retrieval-api` Req 17 requires an unresolved sign-in audited *with its reason*,
-    /// and a failure with no service error has its reason in the source chain alone. A fixed
-    /// fallback string made an unreachable STS and a missing role assignment read identically.
+    fn raw(status: u16) -> HttpResponse {
+        HttpResponse::new(status.try_into().expect("a status code"), SdkBody::empty())
+    }
+
+    fn dispatch_failure() -> SdkError<ErrorMetadata, HttpResponse> {
+        SdkError::dispatch_failure(ConnectorError::io(Box::new(std::io::Error::other(
+            "tcp connect refused",
+        ))))
+    }
+
+    /// A failure with no service error has no upstream reason to carry, so it is named by the
+    /// operation, what the SDK called it, and the cause at the end of its chain — the only part
+    /// that tells a refused connection from a DNS or TLS failure, all of which the SDK calls a
+    /// "dispatch failure". The chain itself stays in the debug log.
     #[test]
-    fn a_failure_with_no_service_error_is_named_by_its_source_chain() {
-        let unreachable: SdkError<ErrorMetadata, ()> = SdkError::dispatch_failure(
-            ConnectorError::io(Box::new(std::io::Error::other("tcp connect refused"))),
-        );
-        let reason = sdk_failure("get_caller_identity", unreachable).to_string();
+    fn a_failure_with_no_service_error_is_named_by_its_cause() {
+        let reason = sdk_failure("get_caller_identity", dispatch_failure()).to_string();
         assert!(
-            reason.contains("get_caller_identity") && reason.contains("tcp connect refused"),
-            "the transport failure names itself: {reason}"
+            reason.contains("get_caller_identity")
+                && reason.contains("dispatch failure")
+                && reason.contains("tcp connect refused"),
+            "the transport failure names its cause: {reason}"
+        );
+        assert!(
+            reason.lines().count() == 1 && reason.len() < 120,
+            "and stays one short line: {reason}"
         );
 
-        let refused: SdkError<ErrorMetadata, ()> = SdkError::service_error(
+        let refused = SdkError::service_error(
             ErrorMetadata::builder()
                 .message("No access to the role 'AdminAccess'")
                 .build(),
-            (),
+            raw(400),
         );
         let reason = sdk_failure("get_caller_identity", refused).to_string();
         assert!(
             reason.contains("No access to the role 'AdminAccess'"),
             "and a service error still speaks for itself: {reason}"
         );
+
+        let unspoken = SdkError::service_error(
+            ErrorMetadata::builder()
+                .code("InvalidClientTokenId")
+                .build(),
+            raw(403),
+        );
+        let reason = sdk_failure("get_caller_identity", unspoken).to_string();
+        assert!(
+            reason.contains("InvalidClientTokenId"),
+            "a service error that sent no message keeps its code: {reason}"
+        );
+    }
+
+    fn classify(code: Option<&str>, status: u16) -> DaemonError {
+        let mut meta = ErrorMetadata::builder().message("because");
+        if let Some(code) = code {
+            meta = meta.code(code);
+        }
+        sdk_failure(
+            "get_session_token",
+            SdkError::service_error(meta.build(), raw(status)),
+        )
+    }
+
+    /// A service that refused what was presented is permanent, and a service that could not answer
+    /// yet is not. The codes below are what the sign-in paths actually meet — a start URL no
+    /// instance serves, a key pair AWS does not recognize, an MFA code it rejects.
+    #[test]
+    fn a_refusal_and_an_outage_are_told_apart() {
+        for code in [
+            "InvalidRequestException",
+            "InvalidClientException",
+            "UnauthorizedClientException",
+            "InvalidClientTokenId",
+            "SignatureDoesNotMatch",
+            "AccessDenied",
+            "AccessDeniedException",
+        ] {
+            assert!(
+                matches!(classify(Some(code), 400), DaemonError::ProviderRefused(_)),
+                "{code} is a refusal: no retry changes it"
+            );
+        }
+
+        // Every code `transient_code` holds, in its order, so the two read as the one list they
+        // are: dropping an arm there fails here.
+        for code in [
+            "Throttling",
+            "ThrottlingException",
+            "ThrottledException",
+            "RequestThrottled",
+            "RequestThrottledException",
+            "TooManyRequestsException",
+            "ProvisionedThroughputExceededException",
+            "TransactionInProgressException",
+            "RequestLimitExceeded",
+            "BandwidthLimitExceeded",
+            "LimitExceededException",
+            "PriorRequestNotComplete",
+            "EC2ThrottledException",
+            "SlowDown",
+            "SlowDownException",
+            "RequestTimeout",
+            "RequestTimeoutException",
+            "IDPCommunicationError",
+            "InvalidIdentityToken",
+            "ExpiredTokenException",
+            "ServiceUnavailable",
+            "ServiceFailure",
+            "InternalFailure",
+            "InternalError",
+            "InternalServerError",
+            "InternalServerException",
+        ] {
+            assert!(
+                matches!(classify(Some(code), 400), DaemonError::Provider(_)),
+                "{code} is worth retrying"
+            );
+        }
+
+        // A 5xx is the service failing and a 429 is throttling, whatever the error was named, so
+        // the status is the backstop for a code the list does not hold.
+        assert!(matches!(
+            classify(Some("SomeUnlistedFault"), 503),
+            DaemonError::Provider(_)
+        ));
+        assert!(matches!(
+            classify(Some("SomeUnlistedThrottle"), 429),
+            DaemonError::Provider(_)
+        ));
+
+        // Nothing the daemon can read as a refusal stays retryable: it has no evidence the input
+        // is wrong, so it must not tell the user to change it.
+        assert!(matches!(classify(None, 400), DaemonError::Provider(_)));
+        assert!(matches!(
+            sdk_failure("get_session_token", dispatch_failure()),
+            DaemonError::Provider(_)
+        ));
     }
 }

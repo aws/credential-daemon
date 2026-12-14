@@ -147,12 +147,14 @@ apply as they do for `boundary/set`.
 | `AccessDenied`, `AccessDeniedException` | `SCOPE_DENIED` | `access_denied` |
 | a refusal citing the scope-layer limit | `SCOPE_DENIED` | `depth_exceeded` |
 | `InvalidSubjectCredentials`, `ExpiredToken` | discard the base session, renew it once unattended, and resend the layers only with a different session; otherwise `REAUTH_REQUIRED` (Requirement 6.2) | — |
-| throttling, 5xx, connect or read timeout, after the SDK's own retries | `PROVIDER_UNAVAILABLE`; remediation: try again later | — |
-| `InsufficientSessionLifetime` | not reachable: the daemon never sends `DurationSeconds` | — |
+| throttling or a transient code AWS itself names, a 5xx, a connect or read timeout, after the SDK's own retries | `PROVIDER_UNAVAILABLE`; remediation: try again later | — |
+| `InsufficientSessionLifetime` | not reachable: this call never sends `DurationSeconds` | — |
 | any other error | `SCOPE_DENIED` | `access_denied`, with STS's code in the message |
 
-An unrecognized STS error fails closed as a denial, not as a retryable failure, because retrying
-a refusal does not change the answer.
+A code AWS itself classifies as throttling or transient is retryable wherever it arrives from:
+`providers::transient_code` holds that list once, and both this classifier and `sdk_failure` read
+it, so the two cannot disagree about what a retry can clear. Every other STS error, named or not,
+fails closed as a denial, because retrying a refusal does not change the answer.
 
 When STS's `AccessDenied` message names the principal (`User: arn:aws:sts::…:assumed-role/… is not
 authorized to perform: sts:GetScopedCredentials`), the daemon extracts the ARN into the

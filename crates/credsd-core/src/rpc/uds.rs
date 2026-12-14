@@ -169,18 +169,43 @@ where
 /// `REAUTH_REQUIRED` must land on [`DaemonError::ReauthRequired`] so an interactive `get`/`run`
 /// still drives the login flow, and either not-found code on [`DaemonError::EnvNotFound`] naming
 /// `subject`. The two auth-lifecycle codes keep their own prose because "timed out" and
-/// "cancelled" imply different next actions for a user, as do the config-state codes. Every other
-/// failure, envelope-level failures included, reaches the caller as [`DaemonError::Remote`]: the
-/// daemon's message, unchanged, so nothing re-prefixes it or tells the user to start a daemon
+/// "cancelled" imply different next actions for a user, as do the config-state codes.
+/// `PROVIDER_REFUSED` lands on [`DaemonError::ProviderRefused`], which is the only reason that
+/// variant exists on the client side: a caller branches on it instead of on the message. Every
+/// other failure, envelope-level failures included, reaches the caller as [`DaemonError::Remote`]:
+/// the daemon's message, unchanged, so nothing re-prefixes it or tells the user to start a daemon
 /// that is already running.
 ///
 /// With no subject there is no env to name, so the daemon's own message is passed through rather
 /// than dressed up as a missing env. This path is not the unprovisioned caller — enumeration
 /// answers that with an empty list (`dispatch::enumerating_uid`) — it is a genuine anomaly the
 /// daemon has already worded.
+/// The daemon's message with its remediation under it, for the codes that carry one. A client
+/// shows what the daemon worded rather than composing its own (`scoped-credentials` 6.5), and
+/// dropping the remediation here is how it would never reach anyone.
+fn with_remediation(error: &RpcError) -> String {
+    match error.remediation() {
+        Some(remediation) => format!("{}\n{remediation}", error.message),
+        None => error.message.clone(),
+    }
+}
+
 pub fn error_to_daemon(subject: Option<&str>, error: RpcError) -> DaemonError {
+    use super::{REASON_AUTH_CODE_REFUSED, REASON_REDIRECT_TIMEOUT};
+    // Only the two reasons a client keys a remedy on; any other `data.reason` maps as its code
+    // does. The daemon's message is shown as it worded it (`error-rendering` Requirement 2).
+    if let (Some(DomainCode::AuthTimeout | DomainCode::ProviderRefused), Some(reason)) =
+        (error.domain_code(), error.reason())
+    {
+        if reason == REASON_AUTH_CODE_REFUSED || reason == REASON_REDIRECT_TIMEOUT {
+            return DaemonError::SignInFailed {
+                reason: reason.to_owned(),
+                message: error.message,
+            };
+        }
+    }
     match error.domain_code() {
-        Some(DomainCode::ReauthRequired) => DaemonError::ReauthRequired(error.message),
+        Some(DomainCode::ReauthRequired) => DaemonError::ReauthRequired(with_remediation(&error)),
         Some(DomainCode::EnvironmentNotFound) => match subject {
             Some(subject) => DaemonError::EnvNotFound(NotFound::environment(subject)),
             None => DaemonError::remote(error.message),
@@ -223,12 +248,10 @@ pub fn error_to_daemon(subject: Option<&str>, error: RpcError) -> DaemonError {
         // (`scoped-credentials` Requirement 6.5).
         Some(DomainCode::ValidationError)
         | Some(DomainCode::ScopeDenied)
-        | Some(DomainCode::ScopeUnsupportedSource) => match error.remediation() {
-            Some(remediation) => DaemonError::remote(format!("{}\n{remediation}", error.message)),
-            None => DaemonError::remote(error.message),
-        },
-        Some(DomainCode::ProviderUnavailable)
-        | Some(DomainCode::WrongCredentialType)
+        | Some(DomainCode::ScopeUnsupportedSource) => DaemonError::remote(with_remediation(&error)),
+        Some(DomainCode::ProviderRefused) => DaemonError::ProviderRefused(with_remediation(&error)),
+        Some(DomainCode::ProviderUnavailable) => DaemonError::remote(with_remediation(&error)),
+        Some(DomainCode::WrongCredentialType)
         | Some(DomainCode::RoleNotAllowed)
         | Some(DomainCode::RoleSelectionUnsupported)
         | Some(DomainCode::IdentityMismatch)
@@ -243,6 +266,104 @@ pub fn error_to_daemon(subject: Option<&str>, error: RpcError) -> DaemonError {
 mod tests {
     use super::*;
 
+    /// `credential-retrieval-api` Requirement 10 AC 12: a re-authentication names what to run,
+    /// and a client shows the daemon's wording rather than composing its own
+    /// (`scoped-credentials` 6.5). Dropping the remedy in this mapping is how no user reads it.
+    /// An error that carries none is left exactly as the daemon worded it.
+    #[test]
+    fn a_reauth_requirement_carries_the_remedy_the_daemon_named() {
+        let mapped = error_to_daemon(
+            Some("work"),
+            RpcError::reauth_required_for_credential(
+                "work",
+                "the Identity Center sign-in is over",
+                "bootstrap the credential again",
+            ),
+        );
+        assert!(
+            matches!(&mapped, DaemonError::ReauthRequired(m)
+                if m.contains("the Identity Center sign-in is over")
+                    && m.contains("bootstrap the credential again")),
+            "{mapped:?}"
+        );
+        let bare = error_to_daemon(
+            None,
+            RpcError::domain(DomainCode::ReauthRequired, "the sign-in is over"),
+        );
+        assert!(
+            matches!(&bare, DaemonError::ReauthRequired(m) if m == "the sign-in is over"),
+            "{bare:?}"
+        );
+    }
+
+    /// `aws-idc-sso-sign-in` 7.4 and 7.5: the two sign-in reasons reach a client as
+    /// `SignInFailed`, carrying the daemon's message as it worded it; any other `data.reason` maps
+    /// as its code does.
+    #[test]
+    fn only_the_sign_in_reasons_become_sign_in_failures() {
+        use crate::rpc::{REASON_AUTH_CODE_REFUSED, REASON_REDIRECT_TIMEOUT};
+        for (code, reason) in [
+            (DomainCode::ProviderRefused, REASON_AUTH_CODE_REFUSED),
+            (DomainCode::AuthTimeout, REASON_REDIRECT_TIMEOUT),
+        ] {
+            let mapped = error_to_daemon(
+                None,
+                RpcError::domain(code, "as worded").with_reason(reason),
+            );
+            assert_eq!(mapped.to_string(), "as worded");
+            assert!(
+                matches!(&mapped, DaemonError::SignInFailed { reason: r, .. } if r == reason),
+                "{mapped:?}"
+            );
+        }
+        let other = error_to_daemon(
+            None,
+            RpcError::domain(DomainCode::ProviderRefused, "boom").with_reason("throttled"),
+        );
+        assert!(
+            matches!(other, DaemonError::ProviderRefused(_)),
+            "{other:?}"
+        );
+        let timeout = error_to_daemon(
+            None,
+            RpcError::domain(DomainCode::AuthTimeout, "slow").with_reason("selection"),
+        );
+        assert!(matches!(timeout, DaemonError::Config(_)), "{timeout:?}");
+        let unavailable = error_to_daemon(
+            None,
+            RpcError::domain(DomainCode::ProviderUnavailable, "boom")
+                .with_reason(REASON_AUTH_CODE_REFUSED),
+        );
+        assert!(
+            matches!(unavailable, DaemonError::Remote(_)),
+            "{unavailable:?}"
+        );
+    }
+
+    /// The remediation a refusal carries has to survive the hop into `DaemonError`, or the client
+    /// shows the message alone and composes its own advice — which is what
+    /// `scoped-credentials` 6.5 forbids. Both provider codes carry one.
+    #[test]
+    fn a_refusal_keeps_the_remediation_the_daemon_sent() {
+        for (code, message) in [
+            (DomainCode::ProviderRefused, "the region is in no partition"),
+            (DomainCode::ProviderUnavailable, "STS did not answer"),
+        ] {
+            let error = RpcError::scope(
+                code,
+                message,
+                crate::rpc::ScopeDetail::default(),
+                "fix what the message names, then bootstrap again",
+            );
+            let shown = error_to_daemon(None, error).to_string();
+            assert!(shown.contains(message), "{shown}");
+            assert!(
+                shown.contains("fix what the message names"),
+                "the remediation reached the client: {shown}"
+            );
+        }
+    }
+
     #[test]
     fn every_domain_code_maps_to_a_distinguishable_daemon_error() {
         let cases = [
@@ -252,6 +373,7 @@ mod tests {
             (DomainCode::AuthTimeout, "timeout"),
             (DomainCode::AuthCancelled, "cancelled"),
             (DomainCode::ProviderUnavailable, "provider"),
+            (DomainCode::ProviderRefused, "refused"),
             (DomainCode::WrongCredentialType, "provider"),
             (DomainCode::RoleNotAllowed, "provider"),
             (DomainCode::RoleSelectionUnsupported, "provider"),
@@ -290,6 +412,10 @@ mod tests {
                 }
                 DaemonError::Config(ref m) if m.starts_with("integrity custody broken") => {
                     "custody"
+                }
+                DaemonError::ProviderRefused(ref m) => {
+                    assert_eq!(m, "boom", "{code:?} must carry the daemon's message");
+                    "refused"
                 }
                 DaemonError::Remote(_) => "provider",
                 ref other => panic!("{code:?} mapped to an unexpected variant: {other:?}"),

@@ -48,7 +48,12 @@ secret by a per-home namespace so two homes on one machine do not collide.
 
 - **Home** — a data directory (`data_dir()`, overridable via `CREDSD_DATA_DIR`,
   `--config-dir`, or the new `--home`). Holds `config.toml`, the `callers/<uid>/`
-  trees, and the sealed credential blobs.
+  trees, and the sealed credential blobs. Under the macOS user-scope argument
+  (`mac-pkg-installation` 9.2), the home derives from the account's home directory as
+  the user database records it, and none of these overrides applies.
+  (AMENDED 2026-12-03: previously overridable in every scope. Any process running as the
+  account can set these variables with `launchctl setenv`, and the shared user-scope
+  definition is what they would redirect.)
 - **Home backend** — the storage backend recorded in a home's `config.toml`
   `[storage]` section. Authoritative for that home's lifetime.
 - **Seed** — a `--storage-backend` flag supplied when a home has no recorded
@@ -69,7 +74,12 @@ process.
      backend recorded, THEN the system SHALL resolve the backend from the seed
      (explicit `--storage-backend` > auto-detect) and
      SHALL write it to `config.toml` `[storage].backend` before initializing
-     encryption.
+     encryption. This SHALL NOT apply under the macOS user-scope argument
+     (`mac-pkg-installation` 9.4), where registration (`mac-pkg-installation` 9.6)
+     initializes the home and a home without a keystore is left untouched.
+     (AMENDED 2026-12-03: previously applied to every `serve`. The shared user-scope
+     definition starts in every account that logs in, so first-serve initialization
+     would mint a keystore in accounts that never registered.)
 
 1.2. The recorded value SHALL be the concrete resolved backend name (never
      "auto"), so a later read is unambiguous even if auto-detection would now
@@ -77,7 +87,8 @@ process.
 
 1.3. WHEN the home has no `config.toml` at all, THEN first serve SHALL create it
      with the `[storage]` section, owned and permissioned as the daemon's other
-     home-root files are.
+     home-root files are. The exception of 1.1 applies.
+     (AMENDED 2026-12-03, with 1.1.)
 
 1.4. Recording the backend SHALL NOT depend on loading the full per-caller
      config model; it is a targeted read/write of the home-root `config.toml`.
@@ -134,7 +145,9 @@ that** I can run one daemon per backend without wiring several paths by hand.
 
 4.3. Explicit `--socket` / `CREDSD_SOCKET` and `--config-dir` /
      `CREDSD_DATA_DIR` SHALL take precedence over the values `--home` derives, so
-     a home path and an explicit socket/data-dir compose predictably.
+     a home path and an explicit socket/data-dir compose predictably. Under the macOS
+     user-scope argument they SHALL be ignored instead (`mac-pkg-installation` 9.2).
+     (AMENDED 2026-12-03, with the Home entry.)
 
 4.4. A relative `CREDSD_DATA_DIR` / `CREDSD_CONFIG_DIR` in effect for the daemon,
      `install` included, SHALL be rejected with a configuration error that names the

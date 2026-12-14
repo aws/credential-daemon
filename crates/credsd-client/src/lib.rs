@@ -40,6 +40,8 @@ pub enum ClientError {
     ReauthRequired(String),
     #[error("credential not found: {0}")]
     NotFound(String),
+    #[error("provider refused: {0}")]
+    Refused(String),
     #[error("daemon error: {0}")]
     Daemon(String),
 }
@@ -281,6 +283,32 @@ impl RpcError {
     fn domain_code(&self) -> Option<&str> {
         self.data.as_ref()?.get("code").and_then(|v| v.as_str())
     }
+
+    /// The daemon's message with its remedy under it, for the codes that carry one. A client
+    /// shows what the daemon worded rather than composing its own
+    /// (`credential-retrieval-api` Requirement 10 AC 12, `scoped-credentials` 6.5).
+    fn with_remediation(&self) -> String {
+        match self
+            .data
+            .as_ref()
+            .and_then(|data| data.get("remediation"))
+            .and_then(|value| value.as_str())
+        {
+            Some(remediation) => format!("{}\n{remediation}", self.message),
+            None => self.message.clone(),
+        }
+    }
+}
+
+/// One daemon error as this client's own. Separate from the socket read so the classification
+/// is reachable without a daemon.
+fn client_error(env: &str, error: RpcError) -> ClientError {
+    match error.domain_code() {
+        Some("REAUTH_REQUIRED") => ClientError::ReauthRequired(error.with_remediation()),
+        Some("ENVIRONMENT_NOT_FOUND") => ClientError::NotFound(env.to_owned()),
+        Some("PROVIDER_REFUSED") => ClientError::Refused(error.message),
+        _ => ClientError::Daemon(error.message),
+    }
 }
 
 #[cfg(unix)]
@@ -359,11 +387,7 @@ async fn fetch(
                 expiration,
             })
         }
-        RpcResponse::Err { error } => Err(match error.domain_code() {
-            Some("REAUTH_REQUIRED") => ClientError::ReauthRequired(error.message),
-            Some("ENVIRONMENT_NOT_FOUND") => ClientError::NotFound(env.to_owned()),
-            _ => ClientError::Daemon(error.message),
-        }),
+        RpcResponse::Err { error } => Err(client_error(env, error)),
     }
 }
 
@@ -426,8 +450,42 @@ pub trait BootstrapHandler: Send + Sync {
     fn select_account(&self, accounts: &[(String, String, String)]) -> Result<String, String>;
     /// Return the role name to use, or an error message to abort the flow.
     fn select_role(&self, roles: &[String]) -> Result<String, String>;
+    /// Identity Center would not list the sign-in's accounts, so there is no list to choose from:
+    /// return the account id to sign in for, or an error message to abort.
+    ///
+    /// `reason` is `listing_refused` or `listing_unavailable`, the classed reason the listing
+    /// failed, and `detail` is Identity Center's own text where it gave one: key on `reason` and
+    /// never on `detail` (`aws-idc-sso-sign-in` 4.4).
+    ///
+    /// The default aborts, which is what a client that cannot ask a user for a pair should do: an
+    /// unanswered step fails the sign-in, the same outcome the failed listing has on its own.
+    fn enter_account_id(&self, reason: &str, detail: Option<&str>) -> Result<String, String> {
+        let _ = detail;
+        Err(format!("this client cannot enter an account id ({reason})"))
+    }
+    /// The role half, with [`enter_account_id`](Self::enter_account_id)'s arguments. Asked after
+    /// that step answers, or alone when only the role listing failed. `account_id` is the account
+    /// the role will be in, so a prompt can name it.
+    fn enter_role_name(
+        &self,
+        reason: &str,
+        account_id: &str,
+        detail: Option<&str>,
+    ) -> Result<String, String> {
+        let _ = (account_id, detail);
+        Err(format!("this client cannot enter a role name ({reason})"))
+    }
     /// Return the MFA code, or an error message to abort the flow.
     fn mfa_code(&self, serial: &str) -> Result<String, String>;
+}
+
+/// A progress step's classed `reason` and the remote text beside it, where the step carries one.
+#[cfg(unix)]
+fn reason_of(params: &serde_json::Value) -> (&str, Option<&str>) {
+    (
+        params.get("reason").and_then(|v| v.as_str()).unwrap_or(""),
+        params.get("detail").and_then(|v| v.as_str()),
+    )
 }
 
 /// Bootstrap or reconfigure a credential. Drives the full interactive flow via `handler`.
@@ -812,6 +870,27 @@ async fn run_streaming_rpc<T: serde::de::DeserializeOwned>(
                         .unwrap_or_default();
                     Some(handler.select_role(&roles).map_err(DaemonError::config)?)
                 }
+                // The listing failed, so there is no list: the pair is entered a value at a time.
+                "enter_account_id" => {
+                    let (reason, detail) = reason_of(&params);
+                    Some(
+                        handler
+                            .enter_account_id(reason, detail)
+                            .map_err(DaemonError::config)?,
+                    )
+                }
+                "enter_role_name" => {
+                    let (reason, detail) = reason_of(&params);
+                    let account_id = params
+                        .get("account_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    Some(
+                        handler
+                            .enter_role_name(reason, account_id, detail)
+                            .map_err(DaemonError::config)?,
+                    )
+                }
                 "mfa_required" => {
                     let serial = params.get("serial").and_then(|v| v.as_str()).unwrap_or("");
                     Some(handler.mfa_code(serial).map_err(DaemonError::config)?)
@@ -933,6 +1012,90 @@ mod streaming_tests {
         }
     }
 
+    /// A step that carries no list reaches the handler with the reason the listing failed, and its
+    /// answer goes back as a respond notification, so the sign-in continues rather than being
+    /// discarded over a call that only names choices (`aws-idc-sso-sign-in` 4.4).
+    #[tokio::test]
+    async fn an_entered_account_id_is_answered_like_a_selection() {
+        struct Enters;
+        impl BootstrapHandler for Enters {
+            fn authorize_code(&self, _: &str) -> Result<String, String> {
+                Err("no prompts in this test".into())
+            }
+            fn select_account(&self, _: &[(String, String, String)]) -> Result<String, String> {
+                Err("a failed listing offers no accounts to select".into())
+            }
+            fn select_role(&self, _: &[String]) -> Result<String, String> {
+                Err("a failed listing offers no roles to select".into())
+            }
+            fn mfa_code(&self, _: &str) -> Result<String, String> {
+                Err("no prompts in this test".into())
+            }
+            fn enter_account_id(
+                &self,
+                reason: &str,
+                detail: Option<&str>,
+            ) -> Result<String, String> {
+                if (reason, detail) != ("listing_unavailable", Some("list_accounts failed: 503")) {
+                    return Err(format!("the step carried {reason} and {detail:?}"));
+                }
+                Ok("111111111111".to_owned())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let mut line = Vec::new();
+            reader.read_until(b'\n', &mut line).await.unwrap();
+            let mut step = serde_json::to_vec(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "type": "enter_account_id",
+                    "reason": "listing_unavailable",
+                    "detail": "list_accounts failed: 503",
+                },
+            }))
+            .unwrap();
+            step.push(b'\n');
+            write.write_all(&step).await.unwrap();
+            let mut answer = Vec::new();
+            // Bounded: a step the client does not answer would otherwise hang this test rather
+            // than fail it, and an unanswered step is exactly what a broken arm here looks like.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_until(b'\n', &mut answer),
+            )
+            .await
+            .expect("the step was answered")
+            .unwrap();
+            let reply = codec::encode_response::<()>(&Response::failure(
+                Id::from(1i64),
+                RpcError::domain(DomainCode::Internal, "stop"),
+            ))
+            .unwrap();
+            write.write_all(&reply).await.unwrap();
+            answer
+        });
+        let request = Request::with_params(
+            Id::from(1i64),
+            "credential/bootstrap",
+            &serde_json::json!({}),
+        )
+        .unwrap();
+        let _ = run_streaming_rpc::<OkResult>(&socket, request, None, &Enters).await;
+
+        let answer: serde_json::Value =
+            serde_json::from_slice(&daemon.await.unwrap()).expect("the respond notification");
+        assert_eq!(answer["method"], "credential/bootstrap/respond");
+        assert_eq!(answer["params"]["selection"], "111111111111");
+    }
+
     /// A daemon that stops mid-frame is a transport failure, as on the one-shot path, and is not
     /// reported as an oversized response.
     #[tokio::test]
@@ -961,5 +1124,100 @@ mod streaming_tests {
         let err = exchange("remote", frame).await.unwrap_err();
         assert!(matches!(err, DaemonError::Remote(_)), "got {err:?}");
         assert_eq!(err.to_string(), "the identity provider refused the code");
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod fetch_tests {
+    use super::*;
+    use credsd_core::rpc::{codec, DomainCode, Id, Response, RpcError};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    /// Answers one `credential/get` with `code` and that message, then hangs up.
+    async fn refuse_with(code: DomainCode, message: &str) -> ClientError {
+        refuse_with_error(RpcError::domain(code, message)).await
+    }
+
+    /// [`refuse_with`] for a refusal built with its `data`, so a field a client reads beside the
+    /// message is on the wire rather than assumed.
+    async fn refuse_with_error(error: RpcError) -> ClientError {
+        let frame =
+            codec::encode_response::<()>(&Response::failure(Id::from(1i64), error)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut line = Vec::new();
+            BufReader::new(read)
+                .read_until(b'\n', &mut line)
+                .await
+                .unwrap();
+            write.write_all(&frame).await.unwrap();
+        });
+        let err = fetch(&socket, "dev", None, None, false)
+            .await
+            .expect_err("the daemon answered with a failure");
+        daemon.await.unwrap();
+        err
+    }
+
+    /// A refusal gets its own variant, so a consumer stops retrying without reading the prose;
+    /// a failure that may clear keeps the generic one.
+    #[tokio::test]
+    async fn a_refused_provider_is_its_own_variant() {
+        let refused = refuse_with(
+            DomainCode::ProviderRefused,
+            "credential 'keys' refused: The security token included in the request is invalid",
+        )
+        .await;
+        match refused {
+            ClientError::Refused(ref message) => {
+                assert!(message.contains("security token"), "{message}")
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+
+        let unavailable = refuse_with(
+            DomainCode::ProviderUnavailable,
+            "credential 'keys' unavailable: connection timed out",
+        )
+        .await;
+        assert!(
+            matches!(unavailable, ClientError::Daemon(_)),
+            "got {unavailable:?}"
+        );
+    }
+
+    /// `credential-retrieval-api` Requirement 10 AC 12: the daemon names what to run and this
+    /// client passes that wording on rather than composing its own. A consumer of this library
+    /// has no other way to learn the remedy — `data` does not survive into `ClientError`.
+    #[tokio::test]
+    async fn a_reauth_requirement_keeps_the_remedy_the_daemon_named() {
+        let refused = refuse_with_error(RpcError::reauth_required_for_credential(
+            "work",
+            "credential 'work' requires re-authentication",
+            "run: creds login --credential work",
+        ))
+        .await;
+        match refused {
+            ClientError::ReauthRequired(ref message) => assert!(
+                message.contains("requires re-authentication")
+                    && message.contains("creds login --credential work"),
+                "{message}"
+            ),
+            other => panic!("expected ReauthRequired, got {other:?}"),
+        }
+
+        let bare = refuse_with(DomainCode::ReauthRequired, "the sign-in is over").await;
+        match bare {
+            ClientError::ReauthRequired(ref message) => {
+                assert_eq!(message, "the sign-in is over")
+            }
+            other => panic!("expected ReauthRequired, got {other:?}"),
+        }
     }
 }

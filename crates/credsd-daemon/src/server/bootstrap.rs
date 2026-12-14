@@ -26,7 +26,9 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 use zeroize::Zeroizing;
 
-use crate::server::dispatch::{authorized_uid, replaced_aside_name, Daemon};
+use crate::server::dispatch::{
+    authorized_uid, provider_code, provider_failure, replaced_aside_name, Daemon,
+};
 use crate::server::integrity::{precheck_for_write, verify_for_write, Verified, BOTH};
 use crate::server::presence::Op;
 use crate::server::process_tree::ancestry_field;
@@ -37,23 +39,26 @@ use credsd_core::config::platform::caller_root;
 #[cfg(feature = "jwt-bearer")]
 use credsd_core::config::JwtBearerConfig;
 use credsd_core::config::{
-    AwsLoginConfig, AwsWebIdentityConfig, DaemonConfig, IamUserConfig, IdentityType, OauthConfig,
-    OauthGrant, RolePair, RolesAnywhereConfig, SsoConfig, StaticSecretConfig,
+    check_account_id, check_role_name, AwsLoginConfig, AwsWebIdentityConfig, DaemonConfig,
+    IamUserConfig, IdentityType, OauthConfig, OauthGrant, RolePair, RolesAnywhereConfig, SsoConfig,
+    StaticSecretConfig,
 };
 use credsd_core::log::escape_log;
 use credsd_core::presence::Challenge;
 use credsd_core::providers::aws_login::{
-    normalize_name, stored_identity, AwsLoginProvider, Identity, SignedIn,
+    normalize_name, principal_of, seal_identity, stored_identity, AwsLoginProvider, Identity,
+    SignedIn, StsCredentials, IDENTITY_FILE,
 };
 use credsd_core::providers::iam_user::SessionTokenProvider;
 use credsd_core::providers::oauth::AwsWebIdentityProvider;
 use credsd_core::providers::roles_anywhere::persist_ingested;
-use credsd_core::providers::sso::SsoProvider;
+use credsd_core::providers::sso::{CachedSsoToken, SignInFailure, SsoProvider};
 use credsd_core::providers::{CredentialProvider, Renewed, Renewer};
 use credsd_core::rpc::{
     codec, BootstrapResult, DomainCode, ImportOutcome, ImportParams, ImportStatus, Notification,
     OkResult, ProfileBootstrapParams, ProfileLoginParams, ProgressParams, ProviderParams, Request,
-    RpcError, NOTIFICATION_PROGRESS,
+    RpcError, NOTIFICATION_PROGRESS, REASON_LISTING_REFUSED, REASON_LISTING_UNAVAILABLE,
+    REASON_MALFORMED_STEP_ANSWER,
 };
 
 /// A user's selection delivered via `profile/bootstrap/respond`.
@@ -243,6 +248,7 @@ pub async fn handle_profile_bootstrap(
     let data_dir = staging.path().to_path_buf();
     let mut signed_in: Option<Identity> = None;
     let mut sign_in_stored: Option<oneshot::Sender<()>> = None;
+    let mut iam_key: Option<StsCredentials> = None;
     let tags = params.tags;
     let staged = match params.provider {
         ProviderParams::AwsIdcSso(sso) => bootstrap_sso(
@@ -259,7 +265,16 @@ pub async fn handle_profile_bootstrap(
             sign_in_stored = Some(stored);
             staged
         }),
-        ProviderParams::AwsIamUser(iam) => bootstrap_iam_user(&data_dir, iam, daemon),
+        ProviderParams::AwsIamUser(iam) => {
+            iam_key = Some(StsCredentials::new(
+                iam.access_key_id.clone(),
+                iam.secret_access_key.clone(),
+                None,
+                None,
+                "credsd-iam-user",
+            ));
+            bootstrap_iam_user(&data_dir, iam, daemon)
+        }
         ProviderParams::AwsRolesAnywhere(ra) => bootstrap_ra(&data_dir, ra, daemon),
         ProviderParams::AwsWebIdentity(oauth) => {
             bootstrap_aws_web_identity(&data_dir, &credential, oauth, daemon, notif_tx).await
@@ -284,12 +299,15 @@ pub async fn handle_profile_bootstrap(
         ProviderParams::StaticSecret(p) => bootstrap_static_secret(&data_dir, p, daemon),
         ProviderParams::Unknown => Err(RpcError::invalid_params("unknown provider type")),
     }?;
+    if signed_in.is_none() {
+        signed_in = record_staged_principal(&credential, &staged, &staging, iam_key, daemon).await;
+    }
     // Tried on the session the sign-in just produced; a refusal stores nothing, since the staging
     // directory is dropped with the error (`scoped-credentials` Requirement 3.8).
     let mut staged = staged;
     let boundary_outcome = match &boundary {
         Some(boundary) => {
-            Some(try_boundary(uid, &credential, &staged, &staging, boundary, daemon).await?)
+            Some(try_boundary(&credential, &staged, &staging, boundary, daemon).await?)
         }
         None => None,
     };
@@ -336,21 +354,46 @@ pub async fn handle_profile_bootstrap(
         expires_at = expires_at.as_str(),
         "bootstrap complete"
     );
-    match (staged.source, signed_in) {
-        (CredentialSource::AwsWebIdentity(config), _) => {
+    match staged.source {
+        CredentialSource::AwsWebIdentity(config) => {
             confirm_aws_web_identity_federates(uid, &credential, config, daemon).await
         }
-        (_, Some(identity)) => to_value(BootstrapResult {
-            boundary: boundary_outcome,
-            credential: Some(credential),
-            identity: Some(identity),
-        }),
-        _ if boundary_outcome.is_some() => to_value(BootstrapResult {
-            boundary: boundary_outcome,
-            credential: Some(credential),
-            identity: None,
-        }),
-        _ => to_value(OkResult {}),
+        source => to_value(bootstrap_reply(
+            &source,
+            credential,
+            signed_in,
+            boundary_outcome,
+        )),
+    }
+}
+
+/// What a committed bootstrap reports: who signed in, for `aws-login` alone, so the CLI can say
+/// who it signed in as (a Principal another source records is kept, not reported), what became of
+/// a boundary, and the account and role an `aws-idc-sso` sign-in is stored with — the pair this
+/// commit installed, whatever resolved it (`credential-retrieval-api` Req 17 AC 12). The
+/// credential's name comes with any of them; with none the reply is `{}`.
+fn bootstrap_reply(
+    source: &CredentialSource,
+    credential: String,
+    signed_in: Option<Identity>,
+    boundary: Option<credsd_core::rpc::BoundarySetResult>,
+) -> BootstrapResult {
+    let identity = signed_in.filter(|_| matches!(source, CredentialSource::AwsLogin(_)));
+    let (account_id, role_name) = match source {
+        CredentialSource::AwsIdcSso(sso)
+            if !sso.account_id.is_empty() && !sso.role_name.is_empty() =>
+        {
+            (Some(sso.account_id.clone()), Some(sso.role_name.clone()))
+        }
+        _ => (None, None),
+    };
+    BootstrapResult {
+        credential: (identity.is_some() || boundary.is_some() || account_id.is_some())
+            .then_some(credential),
+        identity,
+        boundary,
+        account_id,
+        role_name,
     }
 }
 
@@ -393,7 +436,7 @@ async fn confirm_aws_web_identity_federates(
             ),
         )),
         Err(e) => Err(RpcError::domain(
-            DomainCode::ProviderUnavailable,
+            provider_code(&e),
             format!(
                 "credential '{credential}' was saved but federating to AWS failed: {}. Check role_arn and the role's trust policy, then run login again",
                 e.detail()
@@ -403,10 +446,10 @@ async fn confirm_aws_web_identity_federates(
 }
 
 /// The built-in gate's entry decision for a bootstrap of `subject`, from the `files` the entry's
-/// write check verified: `None` when nothing is replaced, or when an `aws-login` sign-in replaces a
-/// credential of the same provider source, whose gate depends on who signs in and so is decided at
-/// commit (`aws-login-identity` Requirement 2); otherwise the spent approval, or the challenge as
-/// the error.
+/// write check verified: `None` when nothing is replaced, or when a source that records a Principal
+/// replaces a credential of the same provider source, whose gate depends on the new material's
+/// Principal and so is decided at commit (`aws-identity-replace` Requirement 2); otherwise the
+/// spent approval, or the challenge as the error.
 pub(crate) fn admit(
     peer: &PeerInfo,
     uid: u32,
@@ -424,7 +467,7 @@ pub(crate) fn admit(
         ..
     } = sources;
     // A replaced boundary is a different source; a first one is not (`scoped-credentials` 2.8).
-    let reason = overwrite_reason(uid, credential)
+    let reason = overwrite_reason(uid, files, credential)
         .map_err(|e| RpcError::domain(DomainCode::Internal, e.to_string()))?
         .filter(|_| {
             boundary_change.is_some()
@@ -535,31 +578,42 @@ impl Sources {
 /// Whether a bootstrap of `requested` over `stored` replaces only the session rather than the
 /// credential. For `aws-login` that is the region and the identity tier: `callback_port` and
 /// `remote` are how the sign-in is carried out, not what it signs in to
-/// (`aws-login-identity` Decision 4). For `aws-idc-sso` it is every stored setting
-/// (`credential-retrieval-api` Req 17 AC 11), which is what `SsoConfig`'s `PartialEq` compares.
-/// A tier change is a different source either way, so the gate still discloses it.
+/// (`aws-login-identity` Decision 4). For `aws-idc-sso` it is every setting but how the sign-in
+/// reaches Identity Center, and an allowed list that grows (`credential-retrieval-api` Req 17
+/// AC 11, `aws-idc-sso-sign-in` Requirement 1.8; `SsoConfig::is_reauth_of`). For `aws-iam-user` and
+/// `aws-roles-anywhere` it is every stored setting (`aws-identity-replace` Requirement 2.1), which
+/// is what their `PartialEq` compares, so a field added to one joins the comparison. A tier change
+/// is a different source either way, so the gate still discloses it.
 fn same_provider_source(stored: Option<&CredentialSource>, requested: &CredentialSource) -> bool {
     match (stored, requested) {
         (Some(CredentialSource::AwsLogin(old)), CredentialSource::AwsLogin(new)) => {
             old.region == new.region && old.identity_type == new.identity_type
         }
-        (Some(CredentialSource::AwsIdcSso(old)), CredentialSource::AwsIdcSso(new)) => old == new,
+        (Some(CredentialSource::AwsIdcSso(old)), CredentialSource::AwsIdcSso(new)) => {
+            new.is_reauth_of(old)
+        }
+        (Some(CredentialSource::AwsIamUser(old)), CredentialSource::AwsIamUser(new)) => old == new,
+        (
+            Some(CredentialSource::AwsRolesAnywhere(old)),
+            CredentialSource::AwsRolesAnywhere(new),
+        ) => old == new,
         _ => false,
     }
 }
 
-/// Whether the same-source exemption also turns on who signed in. An `aws-login` credential
-/// records its Principal, and a sign-in as another one is a replace however equal the settings are
-/// (`aws-login-identity` Requirement 2); every other source records nobody, so equal settings are
-/// the whole decision. The per-provider half of a decision [`same_provider_source`] takes the other
+/// Whether the same-source exemption also turns on who signed in. An AWS credential records its
+/// Principal, and new material for another one is a replace however equal the settings are
+/// (`aws-login-identity` Requirement 2, `aws-identity-replace` Requirement 2); `aws-idc-sso` names
+/// its account and role as settings, and the rest have no AWS Principal, so equal settings are the
+/// whole decision. The per-provider half of a decision [`same_provider_source`] takes the other
 /// half of, kept beside it and exhaustive without a `_` arm: a source added to the gate must answer
 /// this itself rather than inherit whichever side it was written next to.
 fn gate_binds_a_principal(source: &CredentialSource) -> bool {
     match source {
-        CredentialSource::AwsLogin(_) => true,
-        CredentialSource::AwsIdcSso(_)
+        CredentialSource::AwsLogin(_)
         | CredentialSource::AwsIamUser(_)
-        | CredentialSource::AwsRolesAnywhere(_)
+        | CredentialSource::AwsRolesAnywhere(_) => true,
+        CredentialSource::AwsIdcSso(_)
         | CredentialSource::AwsWebIdentity(_)
         | CredentialSource::Jwt(_)
         | CredentialSource::StaticSecret(_)
@@ -583,21 +637,52 @@ fn requested_sso_config(
     params: &credsd_core::rpc::ProviderParamsSso,
     stored: Option<&SsoConfig>,
 ) -> SsoConfig {
+    let account_id = params
+        .account_id
+        .clone()
+        .or_else(|| stored.map(|s| s.account_id.clone()))
+        .unwrap_or_default();
+    let role_name = params
+        .role_name
+        .clone()
+        .or_else(|| stored.map(|s| s.role_name.clone()))
+        .unwrap_or_default();
+    let allowed_roles = kept_allowed_roles(
+        params.allowed_roles.as_deref(),
+        stored,
+        (&account_id, &role_name),
+    );
     SsoConfig {
         start_url: params.start_url.clone(),
         sso_region: params.sso_region.clone(),
-        account_id: params
-            .account_id
-            .clone()
-            .or_else(|| stored.map(|s| s.account_id.clone()))
-            .unwrap_or_default(),
-        role_name: params
-            .role_name
-            .clone()
-            .or_else(|| stored.map(|s| s.role_name.clone()))
-            .unwrap_or_default(),
+        account_id,
+        role_name,
         identity_type: IdentityType::default(),
-        allowed_roles: kept_allowed_roles(params.allowed_roles.as_deref(), stored),
+        allowed_roles,
+        // From the request alone, never the stored entry: a bootstrap that does not ask for the
+        // device-code flow or a port gets the defaults back (`aws-idc-sso-sign-in` 1.3).
+        remote: params.remote,
+        callback_port: params.callback_port,
+    }
+}
+
+/// Refuse an `aws-idc-sso` flow setting no sign-in can run (`aws-idc-sso-sign-in` 1.2 and 1.4):
+/// a port outside `1024..=65535`, or a port beside the device-code flow, which binds no listener.
+/// Enforced here rather than left to a client.
+fn check_sso_flow(remote: bool, callback_port: Option<u16>) -> Result<(), RpcError> {
+    use credsd_core::providers::oauth::callback::{CALLBACK_PORT_MAX, CALLBACK_PORT_MIN};
+    match callback_port {
+        Some(_) if remote => Err(RpcError::invalid_params(
+            "remote and callback_port cannot be used together: the device-code flow binds no \
+             listener",
+        )),
+        Some(port) if !(CALLBACK_PORT_MIN..=CALLBACK_PORT_MAX).contains(&port) => {
+            Err(RpcError::invalid_params(format!(
+                "callback_port must be {CALLBACK_PORT_MIN}–{CALLBACK_PORT_MAX}; omit the field \
+                 for an ephemeral port",
+            )))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -617,8 +702,11 @@ fn requested_source(
             identity_type: IdentityType::default(),
         }),
         ProviderParams::AwsIdcSso(p) => {
+            check_sso_flow(p.remote, p.callback_port)?;
             CredentialSource::AwsIdcSso(requested_sso_config(p, stored_sso(stored)))
         }
+        ProviderParams::AwsIamUser(p) => CredentialSource::AwsIamUser(iam_user_config(p)),
+        ProviderParams::AwsRolesAnywhere(p) => CredentialSource::AwsRolesAnywhere(ra_config(p)),
         _ => return Ok(None),
     };
     requested.set_identity_type(kept_identity_type(
@@ -626,6 +714,31 @@ fn requested_source(
         stored,
     ));
     Ok(Some(requested))
+}
+
+/// The settings an `aws-iam-user` bootstrap stores, at the default tier: the entry gate compares
+/// them before the bootstrap runs and the bootstrap writes them, so both read one construction.
+fn iam_user_config(p: &credsd_core::rpc::ProviderParamsIamUser) -> IamUserConfig {
+    IamUserConfig {
+        region: p.region.clone(),
+        duration_seconds: p.duration_seconds,
+        mfa_serial: p.mfa_serial.clone(),
+        identity_type: IdentityType::default(),
+    }
+}
+
+/// [`iam_user_config`] for `aws-roles-anywhere`.
+fn ra_config(p: &credsd_core::rpc::ProviderParamsRa) -> RolesAnywhereConfig {
+    RolesAnywhereConfig {
+        trust_anchor_arn: p.trust_anchor_arn.clone(),
+        profile_arn: p.profile_arn.clone(),
+        role_arn: p.role_arn.clone(),
+        region: p.region.clone(),
+        duration_seconds: p.duration_seconds,
+        role_session_name: p.role_session_name.clone(),
+        endpoint_url: p.endpoint_url.clone(),
+        identity_type: IdentityType::default(),
+    }
 }
 
 /// Whether `current` is the Principal recorded for the credential in `dir`
@@ -664,8 +777,8 @@ fn identity_bound_digest(
     credsd_core::presence::sha256(&bytes)
 }
 
-/// The challenge description for an identity change under the same provider source: who the
-/// credential signed in as, and who it would sign in as now.
+/// The challenge description for an identity change under the same provider source: the
+/// Principal on record, and the new material's.
 fn describe_identity_change(
     subject: &Subject<'_>,
     previous: Option<&Identity>,
@@ -680,10 +793,12 @@ fn describe_identity_change(
             escape_log(&i.partition)
         )
     };
-    let was = previous.map_or_else(|| "no recorded sign-in".to_owned(), who);
+    let was = previous.map_or_else(
+        || "it has no identity on record".to_owned(),
+        |p| format!("it was for {}", who(p)),
+    );
     format!(
-        "replace existing credential '{credential}' with a new {kind} signed in as {now}; it was \
-         {was}",
+        "replace existing credential '{credential}' with a new {kind} for {now}; {was}",
         credential = subject.credential,
         kind = subject.kind,
         now = who(current),
@@ -788,7 +903,7 @@ async fn bootstrap_aws_login_by_prefix(
     };
     let boundary_outcome = match &boundary {
         Some(boundary) => {
-            Some(try_boundary(uid, &credential, &staged, &staging, boundary, daemon).await?)
+            Some(try_boundary(&credential, &staged, &staging, boundary, daemon).await?)
         }
         None => None,
     };
@@ -816,6 +931,7 @@ async fn bootstrap_aws_login_by_prefix(
         boundary: boundary_outcome,
         credential: Some(credential),
         identity: Some(identity),
+        ..Default::default()
     })
 }
 
@@ -828,8 +944,9 @@ pub(crate) struct Gate {
     pub(crate) digest: [u8; 32],
     /// The approval entry spent, or `None` when the entry check found nothing to overwrite.
     pub(crate) admitted: Option<Admitted>,
-    /// Who an `aws-login` sign-in signed in as. A replace under the same provider source is
-    /// ungated only when this is the Principal on record (`aws-login-identity` Requirement 2).
+    /// The Principal the new material names, for a source that records one. A replace under the
+    /// same provider source is ungated only when this is the Principal on record
+    /// (`aws-identity-replace` Requirement 2).
     pub(crate) signed_in: Option<Identity>,
     /// Whether the entry check read a source entry for this credential.
     pub(crate) stored_entry: bool,
@@ -891,7 +1008,7 @@ pub(crate) async fn commit_bootstrap(
                 boundary_change(&files, subject.credential, staged.boundary.as_ref());
             let same_source =
                 replaced_boundary.is_none() && same_provider_source(stored.as_ref(), &written);
-            let gated = match overwrite_reason(uid, subject.credential)
+            let gated = match overwrite_reason(uid, &files, subject.credential)
                 .map_err(|e| RpcError::domain(DomainCode::Internal, e.to_string()))?
             {
                 None => None,
@@ -995,10 +1112,19 @@ pub(crate) async fn commit_bootstrap(
                     },
                     describe_identity_change(subject, previous.as_ref(), current),
                 );
+                // No record: every credential stored before its source recorded a Principal.
+                let (why, again) = if previous.is_some() {
+                    (
+                        "the new credential is for a different account, user or role than the \
+                         one on record",
+                        " with a credential for the same account, user or role",
+                    )
+                } else {
+                    ("the credential has no identity on record yet", "")
+                };
                 let remediation = format!(
-                    "this sign-in is for a different account or role than the credential \
-                     records, so nothing was saved. sudo creds request approve {id}, then re-run \
-                     the same bootstrap and sign in as the same account and role again",
+                    "{why}, so nothing was saved. sudo creds request approve {id}, then re-run \
+                     the same bootstrap{again}",
                     id = challenge.id
                 );
                 return Err(RpcError::approval_required(&challenge, remediation));
@@ -1010,8 +1136,22 @@ pub(crate) async fn commit_bootstrap(
                 "presence gate: approved identity change spent"
             );
         }
-        (Some((reason, base, _)), _) => {
-            if gate.admitted.as_ref().map(|a| a.base) != Some(base) {
+        (Some((reason, base, unnamed)), _) => {
+            // A same-source replace skips the entry gate, so its approval is spent here.
+            let spent = gate.admitted.is_none()
+                && match daemon.presence.spend(uid, &gate.digest, &base) {
+                    Some(approved) => {
+                        info!(
+                            event = "presence.spent",
+                            pending_operation = approved.as_str(),
+                            credential = %subject.credential,
+                            "presence gate: approved same-source replace spent"
+                        );
+                        true
+                    }
+                    None => false,
+                };
+            if !spent && gate.admitted.as_ref().map(|a| a.base) != Some(base) {
                 let identity_change =
                     identity_type_change(stored.as_ref(), written.identity_type());
                 let challenge = bootstrap_challenge(
@@ -1036,12 +1176,16 @@ pub(crate) async fn commit_bootstrap(
                 );
                 // The provider flow has already run, so the user signed in for nothing. Say so, or
                 // the second sign-in the re-run asks for reads as a bug.
+                // `unnamed`: the same source, but STS did not name the new material's Principal.
+                let why = if unnamed {
+                    "the new credential's identity could not be confirmed, so nothing was saved"
+                } else {
+                    "the credential changed while you were signing in, so that sign-in was discarded"
+                };
                 let remediation = format!(
-                "the credential changed while you were signing in, so that sign-in was \
-                 discarded. sudo creds request approve {id}, then re-run the same bootstrap and sign in \
-                 again",
-                id = challenge.id
-            );
+                    "{why}. sudo creds request approve {id}, then re-run the same bootstrap",
+                    id = challenge.id
+                );
                 return Err(RpcError::approval_required(&challenge, remediation));
             }
         }
@@ -1087,8 +1231,11 @@ impl Staged {
     fn written_source(&self, stored: Option<&CredentialSource>) -> CredentialSource {
         let mut source = self.source.clone();
         if let CredentialSource::AwsIdcSso(config) = &mut source {
-            config.allowed_roles =
-                kept_allowed_roles(self.allowed_roles.as_deref(), stored_sso(stored));
+            config.allowed_roles = kept_allowed_roles(
+                self.allowed_roles.as_deref(),
+                stored_sso(stored),
+                (&config.account_id, &config.role_name),
+            );
         }
         source.set_identity_type(kept_identity_type(self.identity_type, stored));
         source
@@ -1111,12 +1258,23 @@ fn kept_identity_type(
 
 /// The `allowed_roles` a write carries: the list the request names — empty included, which clears
 /// the stored one — or, when it names none, the credential's own (`credential-retrieval-api` Req 17
-/// AC 11). A credential recording another source, or none, keeps nothing.
-fn kept_allowed_roles(requested: Option<&[RolePair]>, stored: Option<&SsoConfig>) -> Vec<RolePair> {
+/// AC 11), less `serves`, the account and role the credential is served for without a pair. A
+/// credential recording another source, or none, keeps nothing.
+///
+/// The one place the subtraction happens, so the list the gate compares is the list the write
+/// persists.
+fn kept_allowed_roles(
+    requested: Option<&[RolePair]>,
+    stored: Option<&SsoConfig>,
+    serves: (&str, &str),
+) -> Vec<RolePair> {
     requested
         .map(<[RolePair]>::to_vec)
         .or_else(|| stored.map(|s| s.allowed_roles.clone()))
         .unwrap_or_default()
+        .into_iter()
+        .filter(|pair| (pair.account_id.as_str(), pair.role_name.as_str()) != serves)
+        .collect()
 }
 
 /// A private directory beside the credentials a bootstrap seals into before commit. Its name
@@ -1274,7 +1432,11 @@ enum Overwrite {
 /// Asked only of records the shared write check has verified: content no snapshot vouches for is
 /// refused there as drift, never offered for approval here, because revalidation is the only way
 /// to ratify it (drift-detection Requirements 3.9, 4).
-fn overwrite_reason(uid: u32, credential: &str) -> std::io::Result<Option<Overwrite>> {
+fn overwrite_reason(
+    uid: u32,
+    files: &TomlFiles,
+    credential: &str,
+) -> std::io::Result<Option<Overwrite>> {
     let root = caller_root(uid);
     // Only `ENOENT` proves the credential holds no sealed material. Any other error leaves it
     // unknown, and unknown must gate: reading it as empty would skip the gate on exactly the
@@ -1292,20 +1454,21 @@ fn overwrite_reason(uid: u32, credential: &str) -> std::io::Result<Option<Overwr
     if sealed {
         return Ok(Some(Overwrite::Credential));
     }
-    Ok(match DaemonConfig::load_from(&root) {
-        Ok((_, credentials)) => credentials
+    // The entry as the verified `credentials.toml` bytes describe it, since the write is made
+    // from them: one check, under the lock, of the bytes written (drift-detection Requirement
+    // 5.8). A re-read could differ, because the lock excludes only daemon writes. `config.toml`
+    // holds no credential entry, so it does not decide whether one is replaced: an invalid one
+    // must not gate a first bootstrap (presence-gated-operations Requirement 1.7).
+    let loaded = std::str::from_utf8(&files.credentials)
+        .ok()
+        .and_then(|text| credsd_core::config::credentials::from_text(text).ok());
+    // A `credentials.toml` that does not load must not read as "nothing to overwrite": that would
+    // turn a malformed file into a gate-free path to replacing what it describes. Empty loads.
+    Ok(loaded.map_or(Some(Overwrite::Credential), |credentials| {
+        credentials
             .contains_key(credential)
-            .then_some(Overwrite::Credential),
-        // Files that exist but do not load must not read as "nothing to overwrite": that would
-        // turn a malformed file into a gate-free path to replacing what it describes. `try_exists`
-        // rather than `exists`, which answers false to a stat failure and would reopen that path
-        // for a file that is there but unstattable.
-        Err(_) => {
-            let present = root.join("credentials.toml").try_exists()?
-                || root.join("config.toml").try_exists()?;
-            present.then_some(Overwrite::Credential)
-        }
-    })
+            .then_some(Overwrite::Credential)
+    }))
 }
 
 /// The identity_type an existing credential would lose to this write (Requirement 4.1). `None`
@@ -1632,9 +1795,9 @@ fn describe_sso_change(
     else {
         return String::new();
     };
-    // Exhaustive, with no `..`: a setting added to `SsoConfig` joins the same-source comparison
-    // through its `PartialEq`, so it would gate a request with no clause saying what changed
-    // unless adding it fails to compile here first.
+    // Exhaustive, with no `..`: a setting added to `SsoConfig` must also be placed in
+    // `SsoConfig::is_reauth_of`, and one that gates a request needs a clause here saying
+    // what changed, so adding it fails to compile here first.
     let SsoConfig {
         start_url,
         sso_region,
@@ -1643,6 +1806,10 @@ fn describe_sso_change(
         // Named by `describe_identity_type_change` instead; see below.
         identity_type: _,
         allowed_roles,
+        // How the sign-in runs, not what it signs in to: never gated, so never described
+        // (`aws-idc-sso-sign-in` 1.8).
+        remote: _,
+        callback_port: _,
     } = new;
     let mut clauses: Vec<String> = Vec::new();
     for (key, was, now) in [
@@ -1781,28 +1948,91 @@ fn staged_base(
     match renewed {
         Ok(crate::providers::Renewed::Ready(creds)) => Ok(Some(creds)),
         Ok(crate::providers::Renewed::ReauthRequired(_)) => Ok(None),
-        Err(e) => Err(RpcError::scope(
-            DomainCode::ProviderUnavailable,
-            format!(
-                "could not get a session for '{credential}' to try its boundary on: {}. Nothing \
-                 was stored.",
-                e.detail()
-            ),
-            credsd_core::rpc::ScopeDetail {
-                reason: None,
-                layer: Some("boundary"),
-                digest: None,
-            },
-            "try the bootstrap again later",
-        )),
+        Err(e) => {
+            let code = provider_code(&e);
+            let remediation = if code == DomainCode::ProviderRefused {
+                "fix what the message names, then bootstrap again"
+            } else {
+                "try the bootstrap again later"
+            };
+            Err(RpcError::scope(
+                code,
+                format!(
+                    "could not get a session for '{credential}' to try its boundary on: {}. \
+                     Nothing was stored.",
+                    e.detail()
+                ),
+                credsd_core::rpc::ScopeDetail {
+                    reason: None,
+                    layer: Some("boundary"),
+                    digest: None,
+                },
+                remediation,
+            ))
+        }
     }
+}
+
+/// Name the Principal the staged material signs in as and seal it beside that material
+/// (`aws-identity-replace` Requirement 1). An `aws-iam-user` key signs `GetCallerIdentity` itself;
+/// an `aws-roles-anywhere` certificate first mints the session it yields (Decision 2). `None` for a
+/// source recorded no such way, or when no session or no answer comes back: the credential is then
+/// stored with no record, as it would be without that spec (Requirement 1.2).
+async fn record_staged_principal(
+    credential: &str,
+    staged: &Staged,
+    staging: &Staging,
+    iam_key: Option<StsCredentials>,
+    daemon: &Daemon,
+) -> Option<Identity> {
+    let creds = match (&staged.source, iam_key) {
+        (CredentialSource::AwsIamUser(_), Some(key)) => key,
+        (CredentialSource::AwsRolesAnywhere(_), _) => {
+            let provider = crate::credential_store::build_provider(
+                credential,
+                &staged.source,
+                &daemon.encryption,
+                staging.path().to_path_buf(),
+            )?;
+            let Ok(Renewed::Ready(session)) = provider.renewer()?.renew().await else {
+                return None;
+            };
+            let credsd_core::credentials::CredentialData::SessionCredentials {
+                access_key,
+                secret_key,
+                session_token,
+            } = &session.data
+            else {
+                return None;
+            };
+            StsCredentials::new(
+                access_key.clone(),
+                secret_key.clone(),
+                Some(session_token.clone()),
+                None,
+                "credsd",
+            )
+        }
+        _ => return None,
+    };
+    let identity = principal_of(
+        creds,
+        &staged.source.scope_region()?,
+        daemon.sts_endpoint.as_deref(),
+    )
+    .await?;
+    seal_identity(&daemon.encryption, staging.path(), &identity)
+        .map_err(
+            |e| warn!(credential = %credential, error = %escape_log(&e), "no Principal recorded"),
+        )
+        .ok()?;
+    Some(identity)
 }
 
 /// Try `boundary` on the session the sign-in just produced, before anything is stored
 /// (`scoped-credentials` Requirement 3.8). The session is minted from the staged material, which
 /// nothing else can read; a source whose session needs a person again is stored unverified.
 async fn try_boundary(
-    uid: u32,
     credential: &str,
     staged: &Staged,
     staging: &Staging,
@@ -1822,17 +2052,12 @@ async fn try_boundary(
         Some(renewer) => staged_base(credential, renewer.renew().await)?,
         None => None,
     };
-    let endpoint = daemon
-        .caller_state(uid)
-        .store
-        .sts_endpoint()
-        .map(str::to_owned);
     let trial = crate::server::boundary::trial_on(
         base.as_ref(),
         credential,
         boundary,
         &region,
-        endpoint.as_deref(),
+        daemon.sts_endpoint.as_deref(),
     )
     .await?;
     Ok(credsd_core::rpc::BoundarySetResult {
@@ -1961,6 +2186,38 @@ pub async fn handle_profile_import(
 
     // Validate before writing anything: an empty secret or a bad identity_type is a request error.
     let identity_types = validate_import_profiles(profiles)?;
+    // Named before the lock, so no other write waits on STS, and only for a profile import would
+    // store (`aws-identity-replace` Requirement 1.1): a skip never reaches STS. The decision under
+    // the lock below is the one that counts; one that turns to import only there stores no record.
+    let stores = || -> Option<()> {
+        let files = TomlFiles::read(uid).ok()?;
+        let existing = credsd_core::config::credentials::from_text(
+            std::str::from_utf8(&files.credentials).ok()?,
+        )
+        .ok()?;
+        let p = &params.profile;
+        matches!(
+            credsd_core::import::decide(&p.name, &p.access_key_id, &p.region, &existing),
+            credsd_core::import::Decision::Import
+        )
+        .then_some(())
+    };
+    let principal = if params.dry_run || stores().is_none() {
+        None
+    } else {
+        principal_of(
+            StsCredentials::new(
+                params.profile.access_key_id.clone(),
+                params.profile.secret_access_key.clone(),
+                None,
+                None,
+                "credsd-iam-user",
+            ),
+            &params.profile.region,
+            daemon.sts_endpoint.as_deref(),
+        )
+        .await
+    };
 
     // One lock across the whole batch (vs N acquire/release cycles). `files` is the dedupe view
     // and the gate's base, read once under the lock; each seal below both checks against and
@@ -1993,6 +2250,7 @@ pub async fn handle_profile_import(
         existing: &mut existing,
         files: &mut files,
         held: guard.held(),
+        principal,
     };
     let result = seal_import_batch(
         uid,
@@ -2054,11 +2312,16 @@ fn gate_import(
     let profiles = std::slice::from_ref(&params.profile);
     for profile in profiles {
         let fresh = matches!(
-            credsd_core::import::decide(&profile.name, &profile.region, existing),
+            credsd_core::import::decide(
+                &profile.name,
+                &profile.access_key_id,
+                &profile.region,
+                existing
+            ),
             credsd_core::import::Decision::Import
         );
         if fresh && !overwrites.iter().any(|o| o.name == profile.name) {
-            if let Some(reason) = overwrite_reason(uid, &profile.name)
+            if let Some(reason) = overwrite_reason(uid, files, &profile.name)
                 .map_err(|e| RpcError::domain(DomainCode::Internal, e.to_string()))?
             {
                 overwrites.push(ImportOverwrite {
@@ -2144,6 +2407,9 @@ struct ImportState<'a> {
     /// The batch's hold on the caller's write lock. Each profile's write checks under it, and
     /// writes the record after each one, so an aborted batch leaves it naming what was sealed.
     held: Held<'a>,
+    /// The Principal the imported key names, read before the lock (`aws-identity-replace`
+    /// Requirement 1.1), or `None` when STS did not name one.
+    principal: Option<Identity>,
 }
 
 /// The per-profile seal loop of [`handle_profile_import`], factored out so the caller can evict
@@ -2164,7 +2430,12 @@ fn seal_import_batch(
         .iter()
         .zip(identity_types)
     {
-        let decision = credsd_core::import::decide(&profile.name, &profile.region, state.existing);
+        let decision = credsd_core::import::decide(
+            &profile.name,
+            &profile.access_key_id,
+            &profile.region,
+            state.existing,
+        );
         let (status, reason) = match decision {
             credsd_core::import::Decision::Skip(reason) => {
                 let status = if dry_run {
@@ -2259,12 +2530,11 @@ async fn bootstrap_sso(
     let identity_type = parse_identity_type(params.identity_type.as_deref())?;
     let mut config = requested_sso_config(&params, stored);
     let temp_config = SsoConfig {
-        start_url: params.start_url.clone(),
-        sso_region: params.sso_region.clone(),
         account_id: String::new(),
         role_name: String::new(),
         identity_type: Default::default(),
         allowed_roles: Vec::new(),
+        ..config.clone()
     };
     let provider = SsoProvider::new(
         credential.to_string(),
@@ -2273,95 +2543,32 @@ async fn bootstrap_sso(
         data_dir.to_path_buf(),
     );
 
-    // Start the device-authorization flow (no UI — the daemon sends a notification).
-    let auth_start = provider
-        .start_auth()
-        .await
-        .map_err(|e| RpcError::domain(DomainCode::Internal, e.to_string()))?;
-
-    send_notif(
-        &notif_tx,
-        &ProgressParams::DeviceCode {
-            verification_uri: auth_start.verification_uri.clone(),
-            user_code: auth_start.user_code.clone(),
-        },
-    )
-    .await?;
-
-    // Poll for the token (up to 5 minutes). The client silently waits.
-    let cached_token = provider
-        .complete_auth(auth_start)
-        .await
-        .map_err(auth_failure)?;
+    let cached_token = run_sso_sign_in(&provider, &notif_tx).await?;
 
     // Account/role resolution: use the request's pair, or the credential's own, and ask the
     // client only when neither supplies one. A re-authentication therefore needs no selection,
     // which a non-interactive sign-in could never answer.
     if config.account_id.is_empty() || config.role_name.is_empty() {
-        let (account_id, role_name) = {
-            let accounts = provider
-                .list_accounts(&cached_token.access_token)
-                .await
-                .map_err(|e| RpcError::domain(DomainCode::Internal, e.to_string()))?;
-            // Slice patterns carry the emptiness check, so there is no separate `is_empty` guard
-            // for a later index to fall out of step with.
-            let account_id = match accounts.as_slice() {
-                [] => {
-                    return Err(RpcError::domain(
-                        DomainCode::ProviderUnavailable,
-                        "no accounts available",
-                    ))
-                }
-                [(id, ..)] => {
-                    info!(account = %id, "single account, auto-selecting");
-                    id.clone()
-                }
-                _ => {
-                    let items: Vec<credsd_core::rpc::AccountInfo> = accounts
-                        .iter()
-                        .map(|(id, name, email)| credsd_core::rpc::AccountInfo {
-                            id: id.clone(),
-                            name: name.clone(),
-                            email: email.clone(),
-                        })
-                        .collect();
-                    await_selection(
-                        &notif_tx,
-                        &respond_slot,
-                        &ProgressParams::SelectAccount { accounts: items },
-                    )
-                    .await?
-                }
-            };
-
-            let roles = provider
-                .list_roles(&cached_token.access_token, &account_id)
-                .await
-                .map_err(|e| RpcError::domain(DomainCode::Internal, e.to_string()))?;
-            let role_name = match roles.as_slice() {
-                [] => {
-                    return Err(RpcError::domain(
-                        DomainCode::ProviderUnavailable,
-                        format!("no roles available in account {account_id}"),
-                    ))
-                }
-                [only] => {
-                    info!(role = %only, "single role, auto-selecting");
-                    only.clone()
-                }
-                _ => {
-                    await_selection(
-                        &notif_tx,
-                        &respond_slot,
-                        &ProgressParams::SelectRole {
-                            roles: roles.clone(),
-                        },
-                    )
-                    .await?
-                }
-            };
-
-            (account_id, role_name)
+        let (account_id, role_name) = match select_pair(
+            &provider,
+            &cached_token.access_token,
+            &notif_tx,
+            &respond_slot,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(Unlisted::Pair(reason)) => {
+                audit_unlisted_pair(credential, None, &reason);
+                enter_pair(&reason, &notif_tx, &respond_slot).await?
+            }
+            Err(Unlisted::Role(account_id, reason)) => {
+                audit_unlisted_pair(credential, Some(&account_id), &reason);
+                let role_name =
+                    enter_role_name(&reason, &account_id, &notif_tx, &respond_slot).await?;
+                (account_id, role_name)
+            }
+            Err(Unlisted::Failed(error)) => return Err(error),
         };
         config.account_id = account_id;
         config.role_name = role_name;
@@ -2395,6 +2602,237 @@ async fn bootstrap_sso(
         },
         sign_in_stored,
     ))
+}
+
+/// Why [`select_pair`] produced no pair. A listing Identity Center refused or could not answer is
+/// not the sign-in's failure: what it left unresolved is asked for instead
+/// (`aws-idc-sso-sign-in` 4.4).
+enum Unlisted {
+    /// The account listing failed, so neither value is settled and both are asked for.
+    Pair(StepReason),
+    /// The role listing failed with the account settled — by the one account the sign-in holds, or
+    /// by a selection the user has just answered — so only the role is asked for.
+    Role(String, StepReason),
+    /// Anything else: a refused access token, a sign-in that holds nothing to serve, or a
+    /// selection the client left unanswered.
+    Failed(RpcError),
+}
+
+/// A failed listing as a step names it (4.4): one of the two classed values, with Identity
+/// Center's own text beside it where there was one, so a client keys on the value and never on
+/// the text.
+struct StepReason {
+    reason: &'static str,
+    detail: Option<String>,
+}
+
+impl StepReason {
+    fn of(error: &credsd_core::error::DaemonError) -> Self {
+        Self {
+            reason: match error {
+                credsd_core::error::DaemonError::ProviderRefused(_) => REASON_LISTING_REFUSED,
+                _ => REASON_LISTING_UNAVAILABLE,
+            },
+            detail: Some(error.detail()).filter(|detail| !detail.is_empty()),
+        }
+    }
+}
+
+/// A failed listing as the sign-in takes it: a step reason for what it left unresolved, or the end
+/// of the sign-in (4.4). `settled_account` is the account the role listing was for, and `None` for
+/// the account listing, which settles nothing.
+///
+/// Identity Center refusing the access token is the second case, and the exception 4.4 carves out
+/// of its own fallback. The fallback keeps a browser login that only lost a call naming choices; a
+/// refused token says the sign-in itself cannot be used, and asking for a pair would commit it
+/// beside a token no `credential/get` can serve from, so the user signs in twice (5.3,
+/// `credential-retrieval-api` Requirement 8 AC 9).
+fn unlisted(
+    provider: &SsoProvider,
+    error: credsd_core::error::DaemonError,
+    settled_account: Option<&str>,
+) -> Unlisted {
+    let credential = &provider.credential_name;
+    if matches!(error, credsd_core::error::DaemonError::ReauthRequired(_)) {
+        warn!(
+            event = "sso.token_refused",
+            credential,
+            account_id = %escape_log(settled_account.unwrap_or("")),
+            detail = %escape_log(&error.detail()),
+            "Identity Center sign-in: access token refused while listing, re-authentication required"
+        );
+        return Unlisted::Failed(RpcError::reauth_required_for_credential(
+            credential,
+            format!(
+                "credential '{credential}' requires re-authentication ({}). Nothing was stored.",
+                error.detail()
+            ),
+            "bootstrap the credential again",
+        ));
+    }
+    match settled_account {
+        None => Unlisted::Pair(StepReason::of(&error)),
+        Some(account_id) => Unlisted::Role(account_id.to_owned(), StepReason::of(&error)),
+    }
+}
+
+/// The pair from what the sign-in holds: the one account or role when there is only one, else the
+/// client's choice from the list (`aws-idc-sso-sign-in` 4.2).
+async fn select_pair(
+    provider: &SsoProvider,
+    access_token: &str,
+    notif_tx: &mpsc::Sender<Vec<u8>>,
+    respond_slot: &RespondSlot,
+) -> Result<(String, String), Unlisted> {
+    let accounts = provider
+        .list_accounts(access_token)
+        .await
+        .map_err(|e| unlisted(provider, e, None))?;
+    // Slice patterns carry the emptiness check, so there is no separate `is_empty` guard
+    // for a later index to fall out of step with.
+    let account_id = match accounts.as_slice() {
+        [] => {
+            return Err(Unlisted::Failed(RpcError::domain(
+                DomainCode::ProviderUnavailable,
+                "no accounts available",
+            )))
+        }
+        [(id, ..)] => {
+            info!(account = %id, "single account, auto-selecting");
+            id.clone()
+        }
+        _ => {
+            let items: Vec<credsd_core::rpc::AccountInfo> = accounts
+                .iter()
+                .map(|(id, name, email)| credsd_core::rpc::AccountInfo {
+                    id: id.clone(),
+                    name: name.clone(),
+                    email: email.clone(),
+                })
+                .collect();
+            await_selection(
+                notif_tx,
+                respond_slot,
+                &ProgressParams::SelectAccount { accounts: items },
+            )
+            .await
+            .map_err(Unlisted::Failed)?
+        }
+    };
+
+    let roles = provider
+        .list_roles(access_token, &account_id)
+        .await
+        .map_err(|e| unlisted(provider, e, Some(&account_id)))?;
+    let role_name = match roles.as_slice() {
+        [] => {
+            return Err(Unlisted::Failed(RpcError::domain(
+                DomainCode::ProviderUnavailable,
+                format!("no roles available in account {account_id}"),
+            )))
+        }
+        [only] => {
+            info!(role = %only, "single role, auto-selecting");
+            only.clone()
+        }
+        _ => await_selection(
+            notif_tx,
+            respond_slot,
+            &ProgressParams::SelectRole {
+                roles: roles.clone(),
+            },
+        )
+        .await
+        .map_err(Unlisted::Failed)?,
+    };
+
+    Ok((account_id, role_name))
+}
+
+/// The pair asked for a value at a time, because the listing that would have offered choices
+/// failed (`aws-idc-sso-sign-in` 4.4). A browser login the user has already completed is not
+/// discarded over a call that only names choices.
+///
+/// Each answer satisfies the rule its param takes on a request (`credential-retrieval-api`
+/// Requirement 17 AC 2), checked here because a step answer passes through no deserializer that
+/// would: a malformed pair reaches `credentials.toml` and breaks every later `credential/get` of
+/// the credential. The assignment behind the pair is not checked, and cannot be — that needs the
+/// listing that just failed.
+async fn enter_pair(
+    reason: &StepReason,
+    notif_tx: &mpsc::Sender<Vec<u8>>,
+    respond_slot: &RespondSlot,
+) -> Result<(String, String), RpcError> {
+    let account_id = await_selection(
+        notif_tx,
+        respond_slot,
+        &ProgressParams::EnterAccountId {
+            reason: reason.reason.to_owned(),
+            detail: reason.detail.clone(),
+        },
+    )
+    .await?;
+    check_account_id(&account_id).map_err(malformed_answer)?;
+    // The class, without the account listing's text: no role listing was made, so Identity Center
+    // gave no text about roles for 4.4's "where it gave one" to carry.
+    let role_name = enter_role_name(
+        &StepReason {
+            reason: reason.reason,
+            detail: None,
+        },
+        &account_id,
+        notif_tx,
+        respond_slot,
+    )
+    .await?;
+    Ok((account_id, role_name))
+}
+
+/// The role half on its own, for a role listing that failed with the account already settled
+/// (4.4). The second half of [`enter_pair`] is this same step. `account_id` is the account the
+/// role will be in, which the step names so a client can say which account it is asking about.
+async fn enter_role_name(
+    reason: &StepReason,
+    account_id: &str,
+    notif_tx: &mpsc::Sender<Vec<u8>>,
+    respond_slot: &RespondSlot,
+) -> Result<String, RpcError> {
+    let role_name = await_selection(
+        notif_tx,
+        respond_slot,
+        &ProgressParams::EnterRoleName {
+            reason: reason.reason.to_owned(),
+            account_id: account_id.to_owned(),
+            detail: reason.detail.clone(),
+        },
+    )
+    .await?;
+    check_role_name(&role_name).map_err(malformed_answer)?;
+    Ok(role_name)
+}
+
+/// A step answer that cannot be a pair, named by its field and its rule and never by its value
+/// (Requirement 10, "Names are validated at deserialize time").
+fn malformed_answer(rule: &'static str) -> RpcError {
+    RpcError::domain(
+        DomainCode::ValidationError,
+        format!("{rule}. Nothing was stored; sign in again."),
+    )
+    .with_reason(REASON_MALFORMED_STEP_ANSWER)
+}
+
+/// Record that Identity Center would not list, with the reason, as an unresolved signed-in user is
+/// recorded: the sign-in stands and the pair came from the client instead
+/// (`aws-idc-sso-sign-in` 4.4).
+fn audit_unlisted_pair(credential: &str, account_id: Option<&str>, reason: &StepReason) {
+    warn!(
+        event = "sso.accounts_unlisted",
+        credential,
+        account_id = %escape_log(account_id.unwrap_or("")),
+        reason = reason.reason,
+        detail = %escape_log(reason.detail.as_deref().unwrap_or("")),
+        "Identity Center sign-in: accounts and roles unlisted, asking for what is unresolved"
+    );
 }
 
 /// Resolve who signed in on a task of its own, and record it once `stored` says the sign-in was
@@ -2487,10 +2925,8 @@ fn bootstrap_iam_user(
     }
     let identity_type = parse_identity_type(params.identity_type.as_deref())?;
     let config = IamUserConfig {
-        region: params.region.clone(),
-        duration_seconds: params.duration_seconds,
-        mfa_serial: params.mfa_serial.clone(),
         identity_type: identity_type.unwrap_or_default(),
+        ..iam_user_config(&params)
     };
     credsd_core::providers::iam_user::persist_key_pair(
         &daemon.encryption,
@@ -2507,6 +2943,15 @@ fn bootstrap_iam_user(
     })
 }
 
+/// Remove the Identity_Record in `dir`, if any. Only its absence is not an error: a record that
+/// stays would name a Principal for material it never named.
+fn remove_record(dir: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(dir.join(IDENTITY_FILE)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// An iam-user access key and its secret, kept as one named pair. Two adjacent `&str` arguments
 /// would let a `(secret, access_key_id)` transposition compile silently and seal the wrong
 /// credentials; the named fields make that a type error at the call site.
@@ -2515,11 +2960,10 @@ struct IamUserKey<'a> {
     secret_access_key: &'a str,
 }
 
-/// Seal an iam-user key pair and write its credential + wrapping env, with the per-uid write lock
-/// assumed already held. The shared seal+write both `bootstrap_iam_user` (one credential) and the
-/// `profile/import` batch (N under one lock) use, so the persist/upsert/env-append sequence lives
-/// in one place (design.md §2). Advances `state.files` to the bytes written and pins what was
-/// sealed in `state.record`; the caller persists the record.
+/// Seal an imported iam-user key pair, with its Principal's Identity_Record or none, and write its
+/// credential + wrapping env, with the per-uid write lock assumed already held. Advances
+/// `state.files` to the bytes written and pins what was sealed in `state.record`; the caller
+/// persists the record.
 fn persist_iam_user_locked(
     credential: &str,
     key: IamUserKey<'_>,
@@ -2538,6 +2982,19 @@ fn persist_iam_user_locked(
         key.secret_access_key,
     )
     .map_err(|e| RpcError::domain(DomainCode::Internal, e.to_string()))?;
+    // The key's own Principal, or none: a record a removed credential left behind must not speak
+    // for a key STS did not name (`aws-identity-replace` Requirement 2.4).
+    let sealed = state
+        .principal
+        .as_ref()
+        .map(|id| seal_identity(encryption, &data_dir, id));
+    if let Some(Err(e)) = &sealed {
+        warn!(credential = %credential, error = %escape_log(e), "no Principal recorded");
+    }
+    if !matches!(sealed, Some(Ok(()))) {
+        remove_record(&data_dir)
+            .map_err(|e| RpcError::domain(DomainCode::Internal, e.to_string()))?;
+    }
     // `existing` is the one parse of the bytes `files` holds, which the import's own dedupe and
     // gate already decided against; a name it holds is skipped before reaching here.
     let stored = state.existing.get(credential).cloned();
@@ -2617,12 +3074,12 @@ async fn run_aws_web_identity(
         daemon.encryption.clone(),
         data_dir.to_path_buf(),
     )
-    .map_err(|e| RpcError::domain(DomainCode::ProviderUnavailable, e.to_string()))?;
+    .map_err(provider_failure)?;
 
     // Bind first: the URL embeds the port, so it cannot be built before the listener exists.
     let pending = provider
         .begin_interactive_login()
-        .map_err(|e| RpcError::domain(DomainCode::ProviderUnavailable, e.to_string()))?;
+        .map_err(provider_failure)?;
 
     send_notif(
         &notif_tx,
@@ -2635,7 +3092,7 @@ async fn run_aws_web_identity(
     provider
         .finish_interactive_login(pending)
         .await
-        .map_err(|e| RpcError::domain(DomainCode::ProviderUnavailable, e.to_string()))
+        .map_err(provider_failure)
 }
 
 async fn bootstrap_aws_login(
@@ -2736,12 +3193,10 @@ async fn run_aws_login(
         daemon.encryption.clone(),
         data_dir.to_path_buf(),
     )
-    .map_err(|e| RpcError::domain(DomainCode::ProviderUnavailable, e.to_string()))?;
+    .map_err(provider_failure)?;
 
     let signed = if config.remote {
-        let pending = provider
-            .begin_remote_login()
-            .map_err(|e| RpcError::domain(DomainCode::ProviderUnavailable, e.to_string()))?;
+        let pending = provider.begin_remote_login().map_err(provider_failure)?;
         let paste = Zeroizing::new(
             await_selection(
                 &notif_tx,
@@ -2755,11 +3210,11 @@ async fn run_aws_login(
         provider
             .finish_remote_login(pending, &paste)
             .await
-            .map_err(|e| RpcError::domain(DomainCode::ProviderUnavailable, e.to_string()))?
+            .map_err(provider_failure)?
     } else {
         let pending = provider
             .begin_interactive_login()
-            .map_err(|e| RpcError::domain(DomainCode::ProviderUnavailable, e.to_string()))?;
+            .map_err(provider_failure)?;
         send_notif(
             &notif_tx,
             &ProgressParams::AuthorizeUrl {
@@ -2770,7 +3225,7 @@ async fn run_aws_login(
         provider
             .finish_interactive_login(pending)
             .await
-            .map_err(|e| RpcError::domain(DomainCode::ProviderUnavailable, e.to_string()))?
+            .map_err(provider_failure)?
     };
     Ok((provider, signed))
 }
@@ -2860,14 +3315,8 @@ fn bootstrap_ra(
 
     let identity_type = parse_identity_type(params.identity_type.as_deref())?;
     let config = RolesAnywhereConfig {
-        trust_anchor_arn: params.trust_anchor_arn.clone(),
-        profile_arn: params.profile_arn.clone(),
-        role_arn: params.role_arn.clone(),
-        region: params.region.clone(),
-        duration_seconds: params.duration_seconds,
-        role_session_name: params.role_session_name.clone(),
-        endpoint_url: params.endpoint_url.clone(),
         identity_type: identity_type.unwrap_or_default(),
+        ..ra_config(&params)
     };
     Ok(Staged {
         boundary: None,
@@ -3070,14 +3519,24 @@ async fn login_one(
     }
 }
 
-async fn login_sso(
+pub(crate) async fn login_sso(
     uid: u32,
     credential: &str,
     sso: &SsoConfig,
     daemon: &Daemon,
     notif_tx: mpsc::Sender<Vec<u8>>,
-    _respond_slot: RespondSlot, // SSO login uses device-code flow; no selection needed
+    _respond_slot: RespondSlot, // a login never asks for a selection (aws-idc-sso-sign-in 4.2)
 ) -> Result<(), RpcError> {
+    // `creds` and the daemon never store both, so only a hand edit gets here (1.3).
+    if sso.remote && sso.callback_port.is_some() {
+        return Err(RpcError::domain(
+            DomainCode::ConfigInvalid,
+            format!(
+                "credential '{credential}' sets both remote and callback_port; the device-code \
+                 flow binds no listener, so remove one"
+            ),
+        ));
+    }
     let data_dir = caller_root(uid).join("credentials").join(credential);
     let provider = SsoProvider::new(
         credential.to_string(),
@@ -3085,8 +3544,14 @@ async fn login_sso(
         daemon.encryption.clone(),
         data_dir,
     );
+    #[cfg(test)]
+    let provider = match crate::server::dispatch::tests::SSO_ENDPOINT.with(|u| u.borrow().clone()) {
+        Some(url) => provider.with_endpoint(url),
+        None => provider,
+    };
 
-    // Try unattended renewal first; only run the device flow when the token is spent.
+    // Unattended refresh first. Only a spent sign-in earns a browser; a transient failure is
+    // reported as itself, so a flaky network never sends the user to sign in (5.5).
     if let Some(renewer) = provider.renewer() {
         match renewer.renew().await {
             Ok(Renewed::Ready(_)) => {
@@ -3095,37 +3560,21 @@ async fn login_sso(
             }
             Ok(Renewed::ReauthRequired(_)) => {}
             Err(e) => {
-                warn!(credential = %credential, error = %escape_log(&e), "unattended SSO renew failed, running device flow");
+                return Err(RpcError::domain(
+                    DomainCode::ProviderUnavailable,
+                    e.detail(),
+                ))
             }
         }
     }
 
-    // Device authorization flow (same as bootstrap, no selection needed — account/role
-    // are already stored in the SsoConfig).
-    let auth_start = provider
-        .start_auth()
-        .await
-        .map_err(|e| RpcError::domain(DomainCode::Internal, e.to_string()))?;
-
-    send_notif(
-        &notif_tx,
-        &ProgressParams::DeviceCode {
-            verification_uri: auth_start.verification_uri.clone(),
-            user_code: auth_start.user_code.clone(),
-        },
-    )
-    .await?;
-
-    let cached_token = provider
-        .complete_auth(auth_start)
-        .await
-        .map_err(auth_failure)?;
+    let cached_token = run_sso_sign_in(&provider, &notif_tx).await?;
 
     // Off the login's path, which runs under a bounded hold on the caller's write lock: see
     // [`audit_signed_in_user`].
     let token = Zeroizing::new(cached_token.access_token.clone());
     let (account_id, role_name) = (sso.account_id.clone(), sso.role_name.clone());
-    // A login replaces nothing but the session, and `complete_auth` has already sealed it, so this
+    // A login replaces nothing but the session, and the sign-in has already sealed it, so this
     // record waits on no later decision.
     let (sealed, stored) = oneshot::channel();
     let _ = sealed.send(());
@@ -3145,15 +3594,71 @@ async fn login_sso(
     Ok(())
 }
 
+/// The interactive half of an `aws-idc-sso` sign-in, shared by bootstrap and login: the flow the
+/// provider's settings select, ending in a sealed token (`aws-idc-sso-sign-in` Requirements 1-3).
+/// Never switches flows on a failure (1.6).
+async fn run_sso_sign_in(
+    provider: &SsoProvider,
+    notif_tx: &mpsc::Sender<Vec<u8>>,
+) -> Result<CachedSsoToken, RpcError> {
+    if provider.config.remote {
+        let auth_start = provider.start_auth().await.map_err(provider_failure)?;
+        send_notif(
+            notif_tx,
+            &ProgressParams::DeviceCode {
+                verification_uri: auth_start.verification_uri.clone(),
+                user_code: auth_start.user_code.clone(),
+            },
+        )
+        .await?;
+        return provider
+            .complete_auth(auth_start)
+            .await
+            .map_err(auth_failure);
+    }
+    let pending = provider.begin_auth_code().await.map_err(sign_in_failure)?;
+    send_notif(
+        notif_tx,
+        &ProgressParams::AuthorizeUrl {
+            url: pending.authorize_url().to_string(),
+        },
+    )
+    .await?;
+    provider
+        .finish_auth_code(pending)
+        .await
+        .map_err(sign_in_failure)
+}
+
+/// An authorization-code sign-in that failed, as the client will see it. The two reasons are what
+/// a client keys its `remote` hint on, so no other failure may carry either (1.7, 2.6).
+fn sign_in_failure(failure: SignInFailure) -> RpcError {
+    match failure {
+        SignInFailure::AuthCodeRefused(reason) => RpcError::domain(
+            DomainCode::ProviderRefused,
+            format!(
+                "IAM Identity Center refused the authorization-code sign-in: {reason}; the \
+                 device-code flow is available by bootstrapping with remote"
+            ),
+        )
+        .with_reason(credsd_core::rpc::REASON_AUTH_CODE_REFUSED),
+        SignInFailure::RedirectTimeout => RpcError::domain(
+            DomainCode::AuthTimeout,
+            credsd_core::providers::oauth::callback::TIMED_OUT,
+        )
+        .with_reason(credsd_core::rpc::REASON_REDIRECT_TIMEOUT),
+        SignInFailure::Failed(e) => provider_failure(e),
+    }
+}
+
 /// A device-code poll that failed, as the client will see it. The wire carries the error's detail
 /// alone: the client renders the category, so relaying the rendered error would show it twice.
 fn auth_failure(e: credsd_core::error::DaemonError) -> RpcError {
     let msg = e.detail();
     if msg.contains("timed out") {
-        RpcError::domain(DomainCode::AuthTimeout, msg)
-    } else {
-        RpcError::domain(DomainCode::Internal, msg)
+        return RpcError::domain(DomainCode::AuthTimeout, msg);
     }
+    RpcError::domain(provider_code(&e), msg)
 }
 
 /// `Ok(true)` when it sealed a new session; `Ok(false)` for a key with no MFA, which needs no login.
@@ -3190,7 +3695,7 @@ async fn login_iam_user(
     let creds = provider
         .mint_with_mfa(&code)
         .await
-        .map_err(|e| RpcError::domain(DomainCode::Internal, e.to_string()))?;
+        .map_err(provider_failure)?;
     provider
         .persist_session(&creds)
         .map_err(|e| RpcError::domain(DomainCode::Internal, e.to_string()))?;
@@ -3379,17 +3884,70 @@ mod auth_failure_tests {
         );
     }
 
-    /// Any other poll failure reaches the client as the daemon's detail, unprefixed.
+    /// `aws-idc-sso-sign-in` 1.7: a refused Registration names the device-code flow in the message
+    /// and carries `auth_code_refused`, which reaches a client as a reason it can key a hint on.
+    #[test]
+    fn a_refused_authorization_code_flow_carries_its_reason() {
+        let wire = sign_in_failure(SignInFailure::AuthCodeRefused("grant not allowed".into()));
+        assert_eq!(wire.domain_code(), Some(DomainCode::ProviderRefused));
+        assert_eq!(wire.reason(), Some("auth_code_refused"));
+        assert!(
+            wire.message.contains("grant not allowed"),
+            "{}",
+            wire.message
+        );
+        assert!(wire.message.contains("remote"), "{}", wire.message);
+        match error_to_daemon(None, wire) {
+            DaemonError::SignInFailed { reason, .. } => assert_eq!(reason, "auth_code_refused"),
+            other => panic!("expected SignInFailed, got {other:?}"),
+        }
+    }
+
+    /// `aws-idc-sso-sign-in` 2.6: no redirect in time is `AUTH_TIMEOUT` with `redirect_timeout`.
+    /// No other failure carries either reason.
+    #[test]
+    fn a_redirect_timeout_carries_its_reason_and_nothing_else_does() {
+        let wire = sign_in_failure(SignInFailure::RedirectTimeout);
+        assert_eq!(wire.domain_code(), Some(DomainCode::AuthTimeout));
+        assert_eq!(wire.reason(), Some("redirect_timeout"));
+        assert!(matches!(
+            error_to_daemon(None, wire),
+            DaemonError::SignInFailed { reason, .. } if reason == "redirect_timeout"
+        ));
+        for other in [
+            sign_in_failure(SignInFailure::Failed(DaemonError::provider("boom"))),
+            auth_failure(DaemonError::provider(
+                "SSO authentication timed out after 300 seconds",
+            )),
+        ] {
+            assert_eq!(other.reason(), None, "{other:?}");
+        }
+    }
+
+    /// Any other poll failure reaches the client as the daemon's detail, unprefixed, under the
+    /// code its class carries — never `INTERNAL`, which says the daemon broke rather than that
+    /// the sign-in was refused or the service was busy.
     #[test]
     fn another_poll_failure_reaches_the_client_verbatim() {
-        let wire = auth_failure(DaemonError::provider(
+        let wire = auth_failure(DaemonError::provider_refused(
             "access denied by the identity provider",
         ));
-        assert_eq!(wire.domain_code(), Some(DomainCode::Internal));
+        assert_eq!(wire.domain_code(), Some(DomainCode::ProviderRefused));
         assert_eq!(
-            error_to_daemon(None, wire).to_string(),
-            "access denied by the identity provider"
+            wire.reason(),
+            None,
+            "no remedy hint for a device-code failure"
         );
+        assert_eq!(wire.message, "access denied by the identity provider");
+        let mapped = error_to_daemon(None, wire);
+        assert_eq!(mapped.detail(), "access denied by the identity provider");
+        assert_eq!(credsd_core::error::prefixes(&mapped.to_string()), 1);
+
+        let busy = auth_failure(DaemonError::provider("the service is unavailable"));
+        assert_eq!(busy.domain_code(), Some(DomainCode::ProviderUnavailable));
+
+        let local = auth_failure(DaemonError::Encryption("seal failed".into()));
+        assert_eq!(local.domain_code(), Some(DomainCode::Internal));
     }
 }
 
@@ -3426,6 +3984,28 @@ mod deny_by_absence_tests {
             let login = authorized_uid(&peer(auth)).unwrap_err();
             assert_eq!(login.domain_code(), Some(DomainCode::CredentialNotFound));
         }
+    }
+}
+
+#[cfg(test)]
+mod remove_record_tests {
+    use super::*;
+
+    /// Every outcome a removal can have: a record removed, no record to remove, and a record that
+    /// will not go (here a non-empty directory in its place), which is the only error.
+    #[test]
+    fn only_a_missing_record_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join(IDENTITY_FILE);
+        std::fs::write(&record, b"sealed").unwrap();
+        remove_record(dir.path()).expect("a record is removed");
+        assert!(!record.exists());
+        remove_record(dir.path()).expect("no record is nothing to do");
+        std::fs::create_dir(&record).unwrap();
+        std::fs::write(record.join("keep"), b"x").unwrap();
+        let err = remove_record(dir.path()).expect_err("a record that will not go is an error");
+        assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(record.join("keep").exists());
     }
 }
 
@@ -3920,6 +4500,8 @@ mod provider_kind_tests {
             sso_region: "us-east-1".to_owned(),
             identity_type: None,
             allowed_roles: None,
+            remote: false,
+            callback_port: None,
         });
         let kind = provider_kind(&params);
         assert!(!kind.contains('\x1b'), "sso fields escape failed: {kind:?}");
@@ -4139,6 +4721,421 @@ mod tests {
         .expect("arn")
     }
 
+    /// One progress notification as a client reads it off the wire:
+    /// `(type, reason, detail, account_id)`.
+    type Step = (String, String, Option<String>, Option<String>);
+
+    fn step_of(line: &[u8]) -> Step {
+        let notif: serde_json::Value = serde_json::from_slice(line).expect("a notification");
+        let params = notif["params"].clone();
+        // `None` is a field's absence, not an empty or null one: `openrpc.json` types both as
+        // strings, so a step that has no text leaves `detail` off the wire. Reported rather than
+        // panicked, so a step whose field is the wrong shape fails the assertion that reads this
+        // instead of killing the responder and waiting out the interactive step limit.
+        let string_of = |key: &str| {
+            params.get(key).map(|value| {
+                value
+                    .as_str()
+                    .unwrap_or("<present but not a string>")
+                    .to_owned()
+            })
+        };
+        (
+            params["type"].as_str().expect("a step type").to_owned(),
+            params["reason"].as_str().unwrap_or_default().to_owned(),
+            string_of("detail"),
+            string_of("account_id"),
+        )
+    }
+
+    /// Answer the first `answers.len()` steps of a flow, one answer each, and collect what was
+    /// asked. Each step's respond sender is in the slot before the notification is sent, so the
+    /// answer is never installed ahead of the step it answers.
+    fn answering(
+        answers: &'static [&'static str],
+        mut notif_rx: mpsc::Receiver<Vec<u8>>,
+        slot: RespondSlot,
+    ) -> tokio::task::JoinHandle<Vec<Step>> {
+        tokio::spawn(async move {
+            let mut asked = Vec::new();
+            for answer in answers {
+                let Some(line) = notif_rx.recv().await else {
+                    break;
+                };
+                asked.push(step_of(&line));
+                let respond = crate::server::lock(&slot)
+                    .take()
+                    .expect("a step that is answered installs its sender first");
+                respond.send((*answer).to_owned()).expect("answer sent");
+            }
+            asked
+        })
+    }
+
+    /// A listing that fails asks the client for the pair as two steps of its own, in order, each
+    /// naming why the listing failed (`aws-idc-sso-sign-in` 4.4). They are not the `select_*`
+    /// steps: a failed listing has no choices to show.
+    ///
+    /// Only the account step carries Identity Center's text, because the account listing is the
+    /// only call that was made: 4.4 asks for that text "where it gave one", and no role listing
+    /// was attempted to give one. Both steps carry the same class, whichever class it is — the
+    /// role step restates it rather than sharing the account step's reason, so both classes are
+    /// driven here. The role step also names the account it is for, which here is the one the
+    /// client has just answered with.
+    #[tokio::test]
+    async fn an_unlisted_pair_is_asked_for_account_first_then_role() {
+        for (reason, class, text) in [
+            (
+                unavailable(),
+                "listing_unavailable",
+                "list_accounts failed: 503",
+            ),
+            (
+                refused(),
+                "listing_refused",
+                "list_accounts failed: AccessDeniedException",
+            ),
+        ] {
+            let (notif_tx, notif_rx) = mpsc::channel(4);
+            let slot: RespondSlot = Arc::new(Mutex::new(None));
+            let asked = answering(&["111111111111", "Developer"], notif_rx, slot.clone());
+
+            let pair = enter_pair(&reason, &notif_tx, &slot)
+                .await
+                .expect("the pair the client entered");
+
+            assert_eq!(pair, ("111111111111".to_owned(), "Developer".to_owned()));
+            assert_eq!(
+                asked.await.expect("the responder finished"),
+                vec![
+                    (
+                        "enter_account_id".to_owned(),
+                        class.to_owned(),
+                        Some(text.to_owned()),
+                        None
+                    ),
+                    (
+                        "enter_role_name".to_owned(),
+                        class.to_owned(),
+                        None,
+                        Some("111111111111".to_owned())
+                    ),
+                ],
+                "both steps carry {class}, only the account step carries the text, and the role \
+                 step names the account it is for"
+            );
+        }
+    }
+
+    /// The reason a failed `ListAccounts` would carry: classed `listing_unavailable`, with
+    /// Identity Center's own text beside it.
+    fn unavailable() -> StepReason {
+        StepReason::of(&credsd_core::error::DaemonError::provider(
+            "list_accounts failed: 503",
+        ))
+    }
+
+    /// The reason a refused `ListAccounts` would carry: classed `listing_refused`, with Identity
+    /// Center's own text beside it.
+    fn refused() -> StepReason {
+        StepReason::of(&credsd_core::error::DaemonError::provider_refused(
+            "list_accounts failed: AccessDeniedException",
+        ))
+    }
+
+    /// 4.4: a role listing that fails with the account settled asks for the role alone — the
+    /// account is not asked for again, it is named on the step instead, and the settled one is
+    /// what the sign-in is stored with.
+    #[tokio::test]
+    async fn an_unlisted_role_is_asked_for_alone() {
+        let (notif_tx, notif_rx) = mpsc::channel(4);
+        let slot: RespondSlot = Arc::new(Mutex::new(None));
+        let asked = answering(&["Developer"], notif_rx, slot.clone());
+        let reason = StepReason::of(&credsd_core::error::DaemonError::provider_refused(
+            "list_roles failed: AccessDeniedException",
+        ));
+
+        let role_name = enter_role_name(&reason, "111111111111", &notif_tx, &slot)
+            .await
+            .expect("the role the client entered");
+
+        assert_eq!(role_name, "Developer");
+        assert_eq!(
+            asked.await.expect("the responder finished"),
+            vec![(
+                "enter_role_name".to_owned(),
+                "listing_refused".to_owned(),
+                Some("list_roles failed: AccessDeniedException".to_owned()),
+                Some("111111111111".to_owned())
+            )],
+            "only the role is asked for, naming its account, and it keeps the role listing's own \
+             text"
+        );
+    }
+
+    /// Each answer takes the rule its param takes on a request (`credential-retrieval-api` Req 17
+    /// AC 2), and a malformed one fails the sign-in with no second ask rather than reaching
+    /// `credentials.toml` as a pair no `credential/get` can match. The message names the field and
+    /// the rule, never the answer.
+    #[tokio::test]
+    async fn a_malformed_answer_fails_the_sign_in_with_no_second_ask() {
+        for (answers, asks, rule) in [
+            (
+                &["1234"] as &'static [&'static str],
+                vec!["enter_account_id"],
+                "twelve digits",
+            ),
+            (
+                &["111111111111", "no spaces here"],
+                vec!["enter_account_id", "enter_role_name"],
+                "1 to 64 letters",
+            ),
+        ] {
+            let (notif_tx, notif_rx) = mpsc::channel(4);
+            let slot: RespondSlot = Arc::new(Mutex::new(None));
+            let asked = answering(answers, notif_rx, slot.clone());
+
+            let refused = enter_pair(&unavailable(), &notif_tx, &slot)
+                .await
+                .expect_err("a malformed answer fails the sign-in");
+
+            assert_eq!(refused.domain_code(), Some(DomainCode::ValidationError));
+            assert_eq!(refused.reason(), Some("malformed_step_answer"));
+            assert!(refused.message.contains(rule), "{}", refused.message);
+            for answer in answers {
+                assert!(!refused.message.contains(answer), "{}", refused.message);
+            }
+            let asked: Vec<String> = asked
+                .await
+                .expect("the responder finished")
+                .into_iter()
+                .map(|(step, ..)| step)
+                .collect();
+            assert_eq!(asked, asks, "nothing is asked twice");
+        }
+    }
+
+    /// A provider over `url` whose credential stores no pair, so resolution lists.
+    fn listing_provider(url: &str, dir: &std::path::Path) -> SsoProvider {
+        SsoProvider::new(
+            "sso.acme".to_owned(),
+            SsoConfig {
+                start_url: "https://example.awsapps.com/start".to_owned(),
+                sso_region: "us-east-1".to_owned(),
+                account_id: String::new(),
+                role_name: String::new(),
+                identity_type: IdentityType::Human,
+                allowed_roles: Vec::new(),
+                remote: false,
+                callback_port: None,
+            },
+            Arc::new(
+                credsd_core::encryption::EncryptionService::new(
+                    credsd_core::encryption::generate_key().expect("key"),
+                )
+                .expect("encryption"),
+            ),
+            dir.to_path_buf(),
+        )
+        .with_endpoint(url.to_owned())
+    }
+
+    /// 4.4: a role listing that fails leaves the account settled, so what is asked for is the role
+    /// alone, the step names the settled account, and that account is the one the sign-in is
+    /// stored with.
+    #[tokio::test]
+    async fn a_refused_role_listing_leaves_the_account_settled() {
+        let mut server = mockito::Server::new_async().await;
+        let _accounts = server
+            .mock("GET", "/assignment/accounts")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{"accountList":[
+                    {"accountId":"111111111111","accountName":"Only","emailAddress":"a@x.test"}
+                ]}"#,
+            )
+            .create_async()
+            .await;
+        let _roles = server
+            .mock("GET", mockito::Matcher::Regex("^/assignment/roles".into()))
+            .with_status(503)
+            .with_header("content-type", "application/json")
+            .with_body("{}")
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let provider = listing_provider(&server.url(), dir.path());
+        let (notif_tx, notif_rx) = mpsc::channel(4);
+        let slot: RespondSlot = Arc::new(Mutex::new(None));
+
+        let Err(Unlisted::Role(account_id, reason)) =
+            select_pair(&provider, "access-token", &notif_tx, &slot).await
+        else {
+            panic!("a failed role listing keeps its account");
+        };
+        assert_eq!(account_id, "111111111111");
+        assert_eq!(reason.reason, "listing_unavailable");
+        // The role listing is the call that failed here, so its text is the text 4.4 carries —
+        // unlike the role step `enter_pair` delegates, which has none.
+        let detail = reason.detail.clone();
+        assert!(
+            detail.as_ref().is_some_and(|detail| !detail.is_empty()),
+            "a failed role listing keeps Identity Center's text"
+        );
+
+        let asked = answering(&["Developer"], notif_rx, slot.clone());
+        enter_role_name(&reason, &account_id, &notif_tx, &slot)
+            .await
+            .expect("the role the client entered");
+
+        assert_eq!(
+            asked.await.expect("the responder finished"),
+            vec![(
+                "enter_role_name".to_owned(),
+                "listing_unavailable".to_owned(),
+                detail,
+                Some("111111111111".to_owned())
+            )],
+            "the step the settled account leads to names that account"
+        );
+    }
+
+    /// 4.4: Identity Center refusing the access token is not a listing a client can answer around.
+    /// At whichever call it surfaces the sign-in ends as `REAUTH_REQUIRED`, rather than asking for
+    /// a pair it would commit beside a token no later `credential/get` can use (5.3).
+    #[tokio::test]
+    async fn a_refused_token_at_either_listing_ends_the_sign_in_rather_than_asking() {
+        for refused_at_accounts in [true, false] {
+            let mut server = mockito::Server::new_async().await;
+            let _accounts = if refused_at_accounts {
+                server
+                    .mock("GET", "/assignment/accounts")
+                    .with_status(401)
+                    .with_header("x-amzn-errortype", "UnauthorizedException")
+                    .with_body(r#"{"message":"Session token not found or invalid"}"#)
+            } else {
+                server
+                    .mock("GET", "/assignment/accounts")
+                    .with_status(200)
+                    .with_body(
+                        r#"{"accountList":[
+                        {"accountId":"111111111111","accountName":"Only","emailAddress":"a@x.test"}
+                    ]}"#,
+                    )
+            }
+            .with_header("content-type", "application/json")
+            .expect_at_least(1)
+            .create_async()
+            .await;
+            let _roles = server
+                .mock("GET", mockito::Matcher::Regex("^/assignment/roles".into()))
+                .with_status(401)
+                .with_header("content-type", "application/json")
+                .with_header("x-amzn-errortype", "UnauthorizedException")
+                .with_body(r#"{"message":"Session token not found or invalid"}"#)
+                .create_async()
+                .await;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let provider = listing_provider(&server.url(), dir.path());
+            let (notif_tx, mut notif_rx) = mpsc::channel(4);
+            let slot: RespondSlot = Arc::new(Mutex::new(None));
+
+            let Err(Unlisted::Failed(refused)) =
+                select_pair(&provider, "access-token", &notif_tx, &slot).await
+            else {
+                panic!("a refused token ends the sign-in; it is not a step reason");
+            };
+
+            assert_eq!(refused.domain_code(), Some(DomainCode::ReauthRequired));
+            assert_eq!(
+                refused
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("credential")),
+                Some(&serde_json::Value::String("sso.acme".to_owned())),
+                "the error names the credential whose sign-in failed"
+            );
+            assert!(
+                refused.data.as_ref().is_some_and(|data| data
+                    .get("remediation")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|remediation| remediation.contains("bootstrap"))),
+                "the remedy is the command that just ran, not a login against an entry that may \
+                 not exist: {:?}",
+                refused.data
+            );
+            assert!(
+                refused.message.contains("Nothing was stored"),
+                "{}",
+                refused.message
+            );
+            assert!(
+                notif_rx.try_recv().is_err(),
+                "no step is asked for a pair the sign-in will not store"
+            );
+        }
+    }
+
+    /// A listing Identity Center refuses or cannot answer is not the sign-in's failure: it asks
+    /// for the pair instead (4.4). A listing that answers with no accounts is not that case — the
+    /// sign-in holds nothing to serve, and the client has nothing to enter.
+    #[tokio::test]
+    async fn a_refused_listing_asks_for_the_pair_and_an_empty_one_fails() {
+        for (status, body, code, expected) in [
+            (503, "{}", None, None),
+            (
+                403,
+                "{}",
+                Some("AccessDeniedException"),
+                Some("listing_refused"),
+            ),
+            (
+                200,
+                r#"{"accountList":[]}"#,
+                None,
+                Some("no accounts available"),
+            ),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let mut mock = server
+                .mock("GET", mockito::Matcher::Any)
+                .with_status(status)
+                .with_header("content-type", "application/json")
+                .with_body(body);
+            if let Some(code) = code {
+                mock = mock.with_header("x-amzn-errortype", code);
+            }
+            let _accounts = mock.create_async().await;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let provider = listing_provider(&server.url(), dir.path());
+            let (notif_tx, _notif_rx) = mpsc::channel(4);
+            let slot: RespondSlot = Arc::new(Mutex::new(None));
+
+            match select_pair(&provider, "access-token", &notif_tx, &slot).await {
+                Err(Unlisted::Pair(reason)) if status != 200 => {
+                    assert_eq!(
+                        reason.reason,
+                        expected.unwrap_or("listing_unavailable"),
+                        "the listing's failure is classed before it reaches a step"
+                    );
+                    assert!(
+                        reason.detail.is_some(),
+                        "Identity Center's text rides beside the class"
+                    );
+                }
+                Err(Unlisted::Failed(error)) if expected.is_some() => {
+                    assert!(
+                        error.message.contains(expected.unwrap_or_default()),
+                        "{}",
+                        error.message
+                    )
+                }
+                other => panic!("unexpected outcome for status {status}: {}", other.is_ok()),
+            }
+        }
+    }
+
     /// An identity-change approval is bound to the move it was shown: a re-run that signs in as
     /// another account, role, user, or partition finds no approval to spend, while a new session
     /// for the approved Principal does.
@@ -4226,8 +5223,9 @@ mod tests {
         }
     }
 
-    /// The challenge names who the credential signed in as and who it would sign in as now,
-    /// with control characters escaped like every other challenge field.
+    /// The challenge names the Principal on record and the new one, with control characters
+    /// escaped like every other challenge field. It speaks of neither as a sign-in: an
+    /// `aws-iam-user` key is not one.
     #[test]
     fn an_identity_change_challenge_names_both_principals() {
         let subject = Subject {
@@ -4242,7 +5240,98 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains('\u{1b}'), "{text}");
-        assert!(describe_identity_change(&subject, None, &was).contains("no recorded sign-in"));
+        assert!(!text.contains("sign"), "{text}");
+        let first = describe_identity_change(&subject, None, &was);
+        assert!(first.contains("no identity on record"), "{first}");
+        assert!(!first.contains("sign"), "{first}");
+    }
+
+    /// The bootstrap reply over every source a caller can tell apart in it, with and without a
+    /// Principal and a boundary outcome: who signed in is reported for `aws-login` alone, so the
+    /// CLI can say who it signed in as; a Principal another source records is not part of its
+    /// reply. An `aws-idc-sso` reply names the pair the sign-in is stored with, whatever resolved
+    /// it (Req 17 AC 12). The credential's name comes with anything reported, and a reply with
+    /// nothing to report is `{}`.
+    #[test]
+    fn only_an_aws_login_reply_names_who_signed_in() {
+        let principal = credsd_core::providers::aws_login::parse_caller_arn(
+            "arn:aws:sts::111111111111:assumed-role/Deploy/s",
+        )
+        .unwrap();
+        let outcome = credsd_core::rpc::BoundarySetResult {
+            credential: "c".into(),
+            digest: "d".into(),
+            changed: true,
+            verified: false,
+            allows_further_scoping: None,
+        };
+        let iam = CredentialSource::AwsIamUser(credsd_core::config::IamUserConfig {
+            region: "us-east-1".into(),
+            duration_seconds: None,
+            mfa_serial: None,
+            identity_type: IdentityType::Human,
+        });
+        let ra = CredentialSource::AwsRolesAnywhere(RolesAnywhereConfig {
+            trust_anchor_arn: "arn:aws:rolesanywhere:us-east-1:111111111111:trust-anchor/ta".into(),
+            profile_arn: "arn:aws:rolesanywhere:us-east-1:111111111111:profile/p".into(),
+            role_arn: "arn:aws:iam::111111111111:role/Deploy".into(),
+            region: None,
+            duration_seconds: None,
+            role_session_name: None,
+            endpoint_url: None,
+            identity_type: IdentityType::default(),
+        });
+        let who = serde_json::json!({
+            "arn": "arn:aws:sts::111111111111:assumed-role/Deploy/s",
+            "partition": "aws",
+            "account": "111111111111",
+            "kind": "role",
+            "name": "Deploy",
+            "session": "s",
+        });
+        let set = serde_json::json!({
+            "credential": "c", "digest": "d", "changed": true, "verified": false,
+        });
+        let sources = [
+            (true, None, aws_login("us-east-1", IdentityType::Human)),
+            (false, None, iam),
+            (false, None, ra),
+            (
+                false,
+                Some(("111111111111", "Developer")),
+                sso("111111111111", &[]),
+            ),
+        ];
+        for (names, pair, source) in &sources {
+            for (signed_in, boundary) in [
+                (None, None),
+                (Some(&principal), None),
+                (None, Some(&outcome)),
+                (Some(&principal), Some(&outcome)),
+            ] {
+                let mut want = serde_json::Map::new();
+                if *names && signed_in.is_some() {
+                    want.insert("identity".into(), who.clone());
+                }
+                if boundary.is_some() {
+                    want.insert("boundary".into(), set.clone());
+                }
+                if let Some((account_id, role_name)) = pair {
+                    want.insert("account_id".into(), serde_json::json!(account_id));
+                    want.insert("role_name".into(), serde_json::json!(role_name));
+                }
+                if !want.is_empty() {
+                    want.insert("credential".into(), serde_json::json!("c"));
+                }
+                let got =
+                    bootstrap_reply(source, "c".into(), signed_in.cloned(), boundary.cloned());
+                assert_eq!(
+                    serde_json::to_value(&got).unwrap(),
+                    serde_json::Value::Object(want),
+                    "{source:?}"
+                );
+            }
+        }
     }
 
     fn aws_login(region: &str, identity_type: IdentityType) -> CredentialSource {
@@ -4268,6 +5357,8 @@ mod tests {
                     role_name: (*role_name).to_owned(),
                 })
                 .collect(),
+            remote: false,
+            callback_port: None,
         })
     }
 
@@ -4304,14 +5395,15 @@ mod tests {
 
     /// An `aws-idc-sso` replace is exempt only when every stored setting is equal
     /// (`credential-retrieval-api` Req 17 AC 11), which is what makes a repeat bootstrap a
-    /// re-authentication. A pair the allowed list already names is not exempt.
+    /// re-authentication. A pair the allowed list already names is not exempt. The allowed list is
+    /// the one setting a request may narrow and stay exempt: a list it grows is not.
     #[test]
     fn every_stored_sso_setting_is_part_of_the_same_source_decision() {
         let stored = sso("111111111111", &[("222222222222", "ReadOnly")]);
         let same = |requested: &CredentialSource| same_provider_source(Some(&stored), requested);
         assert!(same(&stored));
         assert!(!same(&sso("222222222222", &[("222222222222", "ReadOnly")])));
-        assert!(!same(&sso("111111111111", &[])));
+        assert!(same(&sso("111111111111", &[])));
         assert!(!same(&sso(
             "111111111111",
             &[("222222222222", "ReadOnly"), ("333333333333", "Admin")]
@@ -4366,6 +5458,68 @@ mod tests {
                     })
                     .collect()
             }),
+            remote: false,
+            callback_port: None,
+        }
+    }
+
+    /// `aws-idc-sso-sign-in` 1.8: `remote` and `callback_port` decide how the sign-in runs, not
+    /// what it signs in to, so a bootstrap that changes only them is a re-authentication. Every
+    /// other setting still gates.
+    #[test]
+    fn the_sign_in_flow_takes_no_part_in_the_gate() {
+        let stored = CredentialSource::AwsIdcSso(stored_sso_config());
+        let with = |edit: fn(&mut SsoConfig)| {
+            let mut config = stored_sso_config();
+            edit(&mut config);
+            same_provider_source(Some(&stored), &CredentialSource::AwsIdcSso(config))
+        };
+        assert!(with(|c| c.remote = true));
+        assert!(with(|c| c.callback_port = Some(8400)));
+        assert!(!with(
+            |c| c.start_url = "https://other.awsapps.com/start".into()
+        ));
+        assert!(!with(|c| c.role_name = "Admin".into()));
+    }
+
+    /// `aws-idc-sso-sign-in` 1.3: the flow comes from the request alone, so a bootstrap that names
+    /// neither setting returns a `remote` credential with a port to the defaults.
+    #[test]
+    fn a_bootstrap_takes_the_flow_from_the_request_not_the_stored_entry() {
+        let mut stored = stored_sso_config();
+        stored.remote = true;
+        let folded = requested_sso_config(&sso_params(None, None, None, None), Some(&stored));
+        assert!(!folded.remote);
+        assert_eq!(folded.callback_port, None);
+        let mut params = sso_params(None, None, None, None);
+        params.callback_port = Some(8400);
+        assert_eq!(
+            requested_sso_config(&params, Some(&stored)).callback_port,
+            Some(8400)
+        );
+    }
+
+    /// `aws-idc-sso-sign-in` 1.2 and 1.4, enforced by the daemon at the entry check, before the
+    /// gate and any flow: a port out of range, or a port beside `remote`, is `-32602`.
+    #[test]
+    fn an_impossible_flow_setting_is_invalid_params_before_the_gate() {
+        for (remote, port, ok) in [
+            (false, None, true),
+            (true, None, true),
+            (false, Some(1024), true),
+            (false, Some(65535), true),
+            (false, Some(80), false),
+            (true, Some(8400), false),
+        ] {
+            let mut params = sso_params(None, None, None, None);
+            params.remote = remote;
+            params.callback_port = port;
+            let checked = requested_source(&ProviderParams::AwsIdcSso(params), None);
+            match (checked, ok) {
+                (Ok(_), true) => {}
+                (Err(e), false) => assert_eq!(e.code, -32602, "{remote} {port:?}: {e:?}"),
+                (other, _) => panic!("{remote} {port:?}: unexpected {other:?}"),
+            }
         }
     }
 
@@ -4382,6 +5536,8 @@ mod tests {
                 account_id: "222222222222".to_owned(),
                 role_name: "ReadOnly".to_owned(),
             }],
+            remote: false,
+            callback_port: None,
         }
     }
 
@@ -4444,6 +5600,122 @@ mod tests {
         assert!(fresh.account_id.is_empty() && fresh.role_name.is_empty());
         assert_eq!(fresh.identity_type, IdentityType::default());
         assert!(fresh.allowed_roles.is_empty());
+    }
+
+    /// A bootstrap of `params` over a credential storing `stored`, as both decision sites read it:
+    /// the source the write installs, and whether the gate holds it for approval. The two are
+    /// asserted to agree here, since a persisted list that drifts from the compared one is what the
+    /// one subtraction exists to prevent.
+    fn bootstrap_over(
+        stored: &SsoConfig,
+        params: &credsd_core::rpc::ProviderParamsSso,
+    ) -> (SsoConfig, bool) {
+        let source = CredentialSource::AwsIdcSso(stored.clone());
+        let requested = requested_source(&ProviderParams::AwsIdcSso(params.clone()), Some(&source))
+            .expect("a tier that parses")
+            .expect("an aws-idc-sso request folds to a source");
+        let written = Staged {
+            boundary: None,
+            source: requested.clone(),
+            identity_type: None,
+            allowed_roles: params.allowed_roles.clone(),
+        }
+        .written_source(Some(&source));
+        let gated = !same_provider_source(Some(&source), &written);
+        let (CredentialSource::AwsIdcSso(written), CredentialSource::AwsIdcSso(compared)) =
+            (written, requested)
+        else {
+            panic!("an aws-idc-sso request folds to an aws-idc-sso source");
+        };
+        assert_eq!(
+            written, compared,
+            "the entry check and the write read one subtraction"
+        );
+        (written, gated)
+    }
+
+    /// The pairs a config allows, as the test names them.
+    fn allowed(config: &SsoConfig) -> Vec<(&str, &str)> {
+        config
+            .allowed_roles
+            .iter()
+            .map(|pair| (pair.account_id.as_str(), pair.role_name.as_str()))
+            .collect()
+    }
+
+    /// The stored config of [`stored_sso_config`] allowing nothing besides its own pair.
+    fn serving_only_its_own_pair() -> SsoConfig {
+        SsoConfig {
+            allowed_roles: Vec::new(),
+            ..stored_sso_config()
+        }
+    }
+
+    /// Req 17 AC 11: the pair a credential already serves is not a pair its allowed list grows by.
+    /// The AWS CLI derives `allowed_roles` from the profiles it has written, so the pair the first
+    /// sign-in stored arrives in the list of every later one.
+    #[test]
+    fn the_served_pair_in_an_incoming_list_is_not_a_widening() {
+        let (written, gated) = bootstrap_over(
+            &serving_only_its_own_pair(),
+            &sso_params(None, None, None, Some(&[("111111111111", "Developer")])),
+        );
+        assert!(!gated, "the credential already serves that pair");
+        assert!(
+            written.allowed_roles.is_empty(),
+            "and the pair it is served for never lands in its allowed list: {written:?}"
+        );
+    }
+
+    /// A pair the credential does not serve is what the gate is for, however the request arrives at
+    /// it: the served pair drops out and what is left still has to be approved.
+    #[test]
+    fn a_pair_the_credential_does_not_serve_is_still_gated() {
+        let (written, gated) = bootstrap_over(
+            &serving_only_its_own_pair(),
+            &sso_params(
+                None,
+                None,
+                None,
+                Some(&[("111111111111", "Developer"), ("333333333333", "Admin")]),
+            ),
+        );
+        assert!(gated, "the second pair is new");
+        assert_eq!(allowed(&written), vec![("333333333333", "Admin")]);
+    }
+
+    /// An empty incoming list against a stored pair narrows what the credential serves, so it is
+    /// ungated and the stored entry is dropped — which is also how a credential that persisted its
+    /// own pair before this rule clears itself.
+    #[test]
+    fn an_empty_incoming_list_narrows_and_drops_the_stored_pair() {
+        let (written, gated) = bootstrap_over(
+            &stored_sso_config(),
+            &sso_params(None, None, None, Some(&[])),
+        );
+        assert!(!gated, "serving fewer pairs takes nothing new");
+        assert!(
+            written.allowed_roles.is_empty(),
+            "and the pair it no longer serves is gone: {written:?}"
+        );
+    }
+
+    /// The rule composes when the served pair itself moves: the pair the credential served becomes
+    /// an ordinary member of the list, which is a pair the stored list did not hold, so it is gated
+    /// and persisted as one.
+    #[test]
+    fn a_moved_pair_leaves_the_pair_it_replaced_in_the_list() {
+        let (written, gated) = bootstrap_over(
+            &serving_only_its_own_pair(),
+            &sso_params(
+                Some("333333333333"),
+                Some("Admin"),
+                None,
+                Some(&[("111111111111", "Developer"), ("333333333333", "Admin")]),
+            ),
+        );
+        assert!(gated, "the pair the credential served is now an extra pair");
+        assert_eq!(allowed(&written), vec![("111111111111", "Developer")]);
     }
 
     /// A tier that does not parse is refused at the entry, before the fold, so `None` only ever
@@ -4996,7 +6268,8 @@ mod tests {
     async fn a_credential_directory_that_will_not_list_errors_instead_of_reading_as_empty() {
         let c = caller().await;
         assert_eq!(
-            overwrite_reason(c.uid, "db").expect("absent credential"),
+            overwrite_reason(c.uid, &TomlFiles::read(c.uid).expect("files"), "db")
+                .expect("absent credential"),
             None,
             "a credential that does not exist overwrites nothing"
         );
@@ -5005,7 +6278,7 @@ mod tests {
         std::fs::write(c.root.join("credentials").join("db"), b"not a directory")
             .expect("unlistable credential dir");
         assert!(
-            overwrite_reason(c.uid, "db").is_err(),
+            overwrite_reason(c.uid, &TomlFiles::read(c.uid).expect("files"), "db").is_err(),
             "a credential directory that will not list must error, not read as empty"
         );
     }
@@ -5067,6 +6340,25 @@ mod tests {
             "{}",
             failed.message
         );
+        assert_eq!(
+            failed.remediation().as_deref(),
+            Some("try the bootstrap again later")
+        );
+
+        let refused = staged_base(
+            "agent",
+            Err(credsd_core::error::DaemonError::provider_refused(
+                "the security token included in the request is invalid",
+            )),
+        )
+        .expect_err("a refused session fails the bootstrap too");
+        assert_eq!(refused.domain_code(), Some(DomainCode::ProviderRefused));
+        assert_eq!(
+            refused.remediation().as_deref(),
+            Some("fix what the message names, then bootstrap again"),
+            "a refusal must not advise retrying the bootstrap"
+        );
+
         let person = staged_base(
             "agent",
             Ok(crate::providers::Renewed::ReauthRequired(
@@ -5077,5 +6369,101 @@ mod tests {
         )
         .expect("no session to try it on is not an error");
         assert!(person.is_none());
+    }
+
+    /// The overwrite decision reads the bytes the write check verified, not a later read of the
+    /// files: the caller owns them, and the write lock excludes only other daemon writes. Every
+    /// pairing of what the verified bytes hold with what the disk holds at the decision, with
+    /// and without sealed material: the answer is a function of the verified bytes and the
+    /// sealed directory alone. An entry deleted after the check still gates. One added after it is
+    /// content no snapshot vouches for, which the write never read, so it does not raise the gate.
+    /// A `config.toml` that does not load holds no entry, so it gates nothing (Requirement 1.7).
+    #[tokio::test]
+    async fn the_overwrite_decision_reads_the_checked_bytes() {
+        #[derive(Clone, Copy, Debug)]
+        enum Files {
+            Absent,
+            OtherEntry,
+            Entry,
+            BadCredentials,
+            BadConfig,
+            EnvironmentConfig,
+            InvalidConfig,
+        }
+        const ALL: [Files; 7] = [
+            Files::Absent,
+            Files::OtherEntry,
+            Files::Entry,
+            Files::BadCredentials,
+            Files::BadConfig,
+            Files::EnvironmentConfig,
+            Files::InvalidConfig,
+        ];
+        let c = caller().await;
+        let (creds, config) = (c.root.join("credentials.toml"), c.root.join("config.toml"));
+        let put = |files: Files| {
+            for path in [&creds, &config] {
+                if path.exists() {
+                    std::fs::remove_file(path).expect("clear");
+                }
+            }
+            let entry = |name| {
+                credsd_core::config::credentials::upsert_credential_at(
+                    &creds,
+                    name,
+                    &CredentialSource::AwsLogin(AwsLoginConfig {
+                        region: "us-east-1".into(),
+                        callback_port: None,
+                        remote: false,
+                        identity_type: IdentityType::Human,
+                    }),
+                )
+                .expect("entry")
+            };
+            match files {
+                Files::Absent => {}
+                Files::OtherEntry => entry("other"),
+                Files::Entry => entry("db"),
+                Files::BadCredentials => std::fs::write(&creds, "[[[").expect("bad credentials"),
+                Files::BadConfig => std::fs::write(&config, "[[[").expect("bad config"),
+                Files::EnvironmentConfig => {
+                    std::fs::write(&config, "[environment]\n").expect("environment config")
+                }
+                Files::InvalidConfig => {
+                    std::fs::write(&config, "socket_path = \"relative\"\n").expect("invalid config")
+                }
+            }
+        };
+        let sealed = c.root.join("credentials").join("db");
+        let mut wrong = Vec::new();
+        for verified in ALL {
+            for disk in ALL {
+                for material in [false, true] {
+                    put(verified);
+                    let files = TomlFiles::read(c.uid).expect("files");
+                    put(disk);
+                    if material {
+                        std::fs::create_dir_all(&sealed).expect("sealed dir");
+                        std::fs::write(sealed.join("key"), b"sealed").expect("material");
+                    } else if sealed.exists() {
+                        std::fs::remove_dir_all(&sealed).expect("unseal");
+                    }
+                    let gates =
+                        material || matches!(verified, Files::Entry | Files::BadCredentials);
+                    let got = overwrite_reason(c.uid, &files, "db").expect("decision");
+                    if got != gates.then_some(Overwrite::Credential) {
+                        wrong.push(format!(
+                            "verified {verified:?}, disk {disk:?}, sealed {material}: {got:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} decisions disagree with the verified bytes:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
     }
 }

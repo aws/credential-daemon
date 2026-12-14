@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use aws_sdk_sts::config::{BehaviorVersion, Credentials as StsCredentials, Region};
-use aws_sdk_sts::error::ProvideErrorMetadata as _;
 use aws_sdk_sts::Client;
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
@@ -117,6 +116,15 @@ impl SessionTokenProvider {
     /// presenting an `(mfa_serial, token_code)` pair. The only GetSessionToken call site.
     async fn session_token(&self, mfa: Option<(&str, &str)>) -> Result<Credentials> {
         let pair = self.key_pair()?;
+        // The signer panics on a byte a header cannot carry; a key stored before import checked
+        // the id, or edited by hand, must fail here instead.
+        if !crate::rpc::methods::signable_key_id(&pair.access_key_id) {
+            return Err(DaemonError::ConfigInvalid(format!(
+                "stored access_key_id for credential '{}' cannot be signed. Re-run 'creds \
+                 bootstrap --credential {}'.",
+                self.credential_name, self.credential_name
+            )));
+        }
         let signer = StsCredentials::new(
             pair.access_key_id.clone(),
             pair.secret_access_key.expose_secret().to_owned(),
@@ -124,24 +132,23 @@ impl SessionTokenProvider {
             None,
             "credsd",
         );
-        let conf = aws_sdk_sts::Config::builder()
+        let mut conf = aws_sdk_sts::Config::builder()
             .region(Region::new(self.config.region.clone()))
             .credentials_provider(signer)
-            .behavior_version(BehaviorVersion::latest())
-            .build();
-        let mut req = Client::from_conf(conf)
+            .behavior_version(BehaviorVersion::latest());
+        if let Some(md) = crate::user_agent::framework_metadata() {
+            conf.push_framework_metadata(md);
+        }
+        let mut req = Client::from_conf(conf.build())
             .get_session_token()
             .set_duration_seconds(self.config.duration_seconds);
         if let Some((serial, code)) = mfa {
             req = req.serial_number(serial).token_code(code);
         }
-        let out = req.send().await.map_err(|e| {
-            let msg = e
-                .as_service_error()
-                .and_then(|se| se.message())
-                .unwrap_or("AWS authentication failed");
-            DaemonError::provider(msg)
-        })?;
+        let out = req
+            .send()
+            .await
+            .map_err(|e| crate::providers::sdk_failure("AWS authentication", e))?;
 
         let creds = out
             .credentials()
@@ -334,6 +341,29 @@ mod tests {
             provider.renew().await.unwrap(),
             Renewed::ReauthRequired(ReauthInput::Code { .. })
         ));
+    }
+
+    /// A stored key id no request header can carry (written by an older build, or hand-edited)
+    /// fails renewal with an error naming the field and not the value. The SDK signer would panic
+    /// on it, so the refusal comes before any request is built: no id here reaches the network.
+    #[tokio::test]
+    async fn renew_refuses_a_stored_key_id_no_header_can_carry() {
+        let ids = (0u8..=127)
+            .map(|b| format!("AKIA{}", b as char))
+            .chain(["AKIA\u{e9}".to_owned(), String::new()])
+            .filter(|id| !crate::rpc::methods::signable_key_id(id));
+        for id in ids {
+            let encryption = service();
+            let dir = tempdir().unwrap();
+            persist_key_pair(&encryption, dir.path(), &id, "secretkey").unwrap();
+            let err = provider(encryption, dir.path().to_path_buf())
+                .renew()
+                .await
+                .expect_err("an unsignable key id must not renew")
+                .to_string();
+            assert!(err.contains("access_key_id"), "{id:?}: {err}");
+            assert!(id.is_empty() || !err.contains(&id), "{id:?} leaked: {err}");
+        }
     }
 
     #[test]

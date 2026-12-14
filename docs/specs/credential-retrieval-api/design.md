@@ -167,6 +167,7 @@ table is the contract; a variant missing from it must not fall through to a defa
 | `EnvNotFound(_)` | `ENVIRONMENT_NOT_FOUND` | Also the response for *not authorized* and for a credential the context does not reach (Req 8 AC 3-4). The three are indistinguishable to the caller and distinct in the audit record. |
 | `ReauthRequired(_)` | `REAUTH_REQUIRED` + `data.environment`, `data.remediation` | The one domain code with required context; remedy is a login, not a policy change (Req 3 AC 5). |
 | `Provider(_)` | `PROVIDER_UNAVAILABLE` | Transient; remedy is retry. |
+| `ProviderRefused(_)` | `PROVIDER_REFUSED` | Permanent (Req 8 AC 9); remedy is to change what was presented. |
 | `CredentialsExpired` | `REAUTH_REQUIRED` | Same remedy, same code — expiry is not its own branch for a caller. |
 | `Config(_)`, `Storage(_)`, `Encryption(_)`, `Io(_)`, `Json(_)`, `Toml(_)` | `INTERNAL` | Message must not echo config content or paths beyond what the operator already knows. |
 | caller config fails validation (not a `DaemonError`) | `CONFIG_INVALID` | Raised at dispatch for `credential/get`, `credential/list` and `credential/tag`; nothing is served. The message names the credential and key, never a value. Unlike `CONFIG_DRIFTED` (remedy: revalidate), the remedy is to edit the file, then revalidate. |
@@ -182,6 +183,92 @@ Two rules that are easy to violate later:
   conditions stay unnamed until the Requested_Scope grammar exists, because AC 5 makes codes
   additive-only and a name coined before its domain is permanent. Both are unreachable
   while nothing populates a `Scope`.
+
+## Transient and permanent provider failures
+
+The split Requirement 8 AC 9 requires is decided at the provider boundary, in
+`providers::sdk_failure`: that is the last place the AWS SDK's error is still typed. Past it a
+failure is a `DaemonError` carrying a string, and a string can only be classified by matching its
+text — which breaks the first time a service rewords a message.
+
+| `SdkError` | `DaemonError` | Wire |
+|---|---|---|
+| a service error whose code is in `transient_code` | `Provider` | `PROVIDER_UNAVAILABLE` |
+| a service error with no code at all | `Provider` | `PROVIDER_UNAVAILABLE` |
+| a service error whose status is 5xx or 429, whatever its code | `Provider` | `PROVIDER_UNAVAILABLE` |
+| a timeout, a dispatch failure (DNS, connect, TLS, proxy), an unreadable response, a request that would not build | `Provider` | `PROVIDER_UNAVAILABLE` |
+| every other service error | `ProviderRefused` | `PROVIDER_REFUSED` |
+
+The first decision is the error code, not the HTTP status: the query-protocol services answer a
+throttle with a 400, so a status rule alone would read "slow down" as "fix your input". The status
+is the backstop under it — a 5xx is the service failing to answer and a 429 is throttling, whatever
+the error was named, so a code the list does not hold is still retryable when it arrives with one
+of those. `transient_code` is a faithful copy of the throttling and transient error-code lists the
+SDK itself retries on (`aws_runtime::retries::classifiers`), plus the per-operation additions STS
+makes and the server-fault spellings the services use. Copied whole, including codes for services
+this daemon never calls, so it can be checked against its source rather than against a reading of
+which calls the daemon makes; it is one list for every provider because a throttle is spelled the
+same way wherever it comes from.
+
+The per-operation additions are the codes an STS operation documents as "retry", which the shared
+lists do not carry: `IDPCommunicationError`, and the `InvalidIdentityToken` and
+`ExpiredTokenException` of `AssumeRoleWithWebIdentity`, whose documented remedy is a fresh
+identity token and another attempt — which is what the next renewal does on its own, with nothing
+for the user to change in between.
+
+`scope.rs` classifies `GetScopedCredentials` separately, into the scope-specific failures
+`scoped-credentials` names (a malformed policy, a packed policy too large, an invalid session, a
+denial, the layer limit); `transient_code` is the one thing the two classifiers share, so their
+retryable sets cannot drift while their taxonomies stay independent.
+
+A service error neither rule excuses is a refusal: the request reached the service, which answered
+with an error it had a name for, at a status that says the fault was the request's. A failure with
+no service error at all is retryable, which is the opposite default — there the daemon has no
+evidence the input is wrong, and the bucket holds exactly the transport failures (a proxy, a
+resolver, a captive portal) where "fix what you presented" is wrong advice and a retry is right.
+
+The message is the service's own where it sent one, and its error code where it sent a code and no
+message — the code is what the user has to act on, and the operation name alone would drop it. A
+failure with no service error has no upstream reason to carry at all: there the message names the
+operation, what the SDK called the failure, and the cause at the end of the error's source chain.
+That last part is what distinguishes a refused connection from a DNS failure, a TLS failure and a
+rejecting proxy, all of which the SDK calls a "dispatch failure" and nothing else, and the audit
+record of an unresolved sign-in is the one reader that needs them told apart. The chain in full
+goes to the debug log rather than into the message.
+
+A provider's own refusal of a value it was configured with, decided locally and never sent
+anywhere — an `aws-login` region in no AWS partition (`sign-in-partitions` Requirement 1.2) — is
+`ProviderRefused` directly, without reaching the classifier.
+
+Wrong input the daemon cannot tell from an outage therefore reads as retryable, and two shapes of
+it do. A region that is well formed and in a known partition but does not exist — `us-easst-1`
+satisfies both the shape rule and the `us-` prefix — resolves to a host name that does not, and so
+does a start URL whose host is a typo. Both fail as DNS, with no answer from any service, and are
+reported `PROVIDER_UNAVAILABLE`. Refusing them locally would take a list of every real region and
+Identity Center host, which is the opposite of how the partition table is built: it matches on
+prefix so a new AWS region works without a code change, and failing closed on an unknown
+*partition* is a narrower promise than failing closed on an unknown *region*. The cost is bounded
+— the user is told to retry something that will keep failing, with the resolver's own cause in the
+message — and it is preferred to a list that goes stale in the other direction, refusing a region
+that has since launched.
+
+One answer routes past the split: Identity Center reports an access token it has revoked or
+invalidated as `UnauthorizedException`, and `get_role_credentials` maps that one exception to
+`ReauthRequired`, so `renew_role` answers it with the same browser challenge an absent or spent
+token yields (Req 3 AC 5). `PROVIDER_REFUSED` would be true of the token and useless to the user,
+whose only remedy is a login; `PROVIDER_UNAVAILABLE` would have the store retry it forever. The
+same exception from `list_accounts` and `list_account_roles` is classified by `sdk_failure` as any
+other: both run inside the interactive bootstrap on a token minted seconds earlier, and neither
+has a re-auth channel to return.
+
+A caller reads the split as a type rather than as prose: `rpc/uds.rs`'s `error_to_daemon` maps
+`PROVIDER_REFUSED` onto `DaemonError::ProviderRefused`, and `credsd-client` onto
+`ClientError::Refused`, so a Rust consumer branches on the variant instead of matching the message.
+Because the client re-categorizes that code, the daemon sends the error's `detail()` and never its
+rendered text, which is what keeps one category prefix in what the user reads (`error-rendering`
+Requirement 2.3). The message still carries the verdict in words — "refused" where a retryable
+failure says "unavailable" — because `DomainCode` is an open enum and a client built before the
+code existed decodes it to `Unknown` and shows the message alone.
 
 ## Name validation at deserialize time
 
@@ -257,7 +344,8 @@ deserialize like a name. The handler adds two steps to the order above:
 `creds bootstrap aws-idc-sso --allow-role ACCOUNT_ID:ROLE_NAME` and stored with the rest of the
 sealed entry. Changing it is a re-bootstrap over an existing credential, which the Req 1.7
 overwrite gate already holds for approval; the approval binds the digest of the params, list
-included, and its description names every listed pair.
+included, and its description names every pair the bootstrap would store, which is the listed
+pairs less the credential's own.
 
 The store keys its cache by `(uid, credential, pair)`, where `pair` is `None` for the stored
 account and role, and its renewal turn locks by `(uid, credential)`, so the pairs of one
@@ -287,7 +375,9 @@ under the per-caller write lock. `overwrite_reason` reports that the credential 
 sealed material, and `same_provider_source` clears that reason when the stored source matches the
 request. The SSO arm compares `start_url`, `sso_region`, `identity_type`, `account_id`,
 `role_name`, and `allowed_roles` against the entry, reading the `TomlFiles` bytes the write check
-verified rather than the file again, so a swap after the check cannot exempt a replace.
+verified rather than the file again, so a swap after the check cannot exempt a replace. Every
+setting but the allowed list is compared for equality; `SsoConfig::is_reauth_of` compares that one
+as a subset, which is why it reads in one direction.
 
 The commit comparison is the one AC 11 names, because it holds the lock the write holds: it
 compares the staged `SsoConfig`, the settings the sign-in ran on, against the entry as it then
@@ -308,13 +398,21 @@ bootstrap of a user with several accounts would send `select_account` and wait f
 "Omitted" has to be a value the wire carries, so `ProviderParamsSso.allowed_roles` is
 `Option<Vec<RolePair>>`: a `Vec` under `#[serde(default)]` reads an absent list and an empty one
 as the same thing, and AC 11 turns on the difference between them — absent keeps the stored list,
-`[]` clears it under approval. `account_id` and `role_name` are already `Option<String>`, so they
+`[]` clears it. `account_id` and `role_name` are already `Option<String>`, so they
 need no change. The wire stays additive; a Rust caller building the struct literally gains one
 field to name.
 
-The rule is "every stored setting equal", not a list of settings a repeat may change. One
-comparison is cheaper to hold than a per-field policy, and it keeps the gate table reading as a
-single rule — a sign-in that changes nothing but the session — with one definition per source.
+What a request names is not what is stored: `kept_allowed_roles` subtracts the pair the credential
+is served for, and both the gate and the write read that one function, so the list compared is the
+list persisted. The subtraction is what makes the AWS CLI's `allowed_roles` safe to take at face
+value — it derives the list from the profiles it has already written, so the pair the first sign-in
+stored comes back in every later list, and a comparison that kept it would demand an approval to
+serve what is already served. The CLI only ever writes the field and never reads it back, so
+dropping the pair on the way in changes nothing a client can observe.
+
+The rule is "every stored setting equal", with the allowed list the one exception: it gates where
+it grows. One comparison is cheaper to hold than a per-field policy, and it keeps the gate table
+reading as a single rule — a sign-in that serves nothing new — with one definition per source.
 A pair the allowed list already names is deliberately inside the gate: `account_id` and
 `role_name` are the pair a request naming none is served, so moving the default changes what
 every such consumer receives, even though a request naming the pair could already reach it. The
@@ -358,6 +456,97 @@ credentials.
 The outcome is audited and nothing else — neither call site applies `?` to it — so an unresolved
 identity leaves the sign-in successful, which is what Requirement 17's "Who signed in" requires of
 a credential whose stored pair the instance may no longer assign.
+
+### Listing a sign-in's accounts and roles (AC 13-14)
+
+`credential/accounts` and `credential/roles` are each one request and one response.
+`credential/accounts` takes the credential and calls `ListAccounts`; `credential/roles` takes the
+credential and an `account_id` and calls `ListAccountRoles`. Both renew the sealed access token
+first, go through `SsoProvider`, and return the entries with a servable flag on each.
+
+**Plain methods, not streamed pickers.** The account and role pickers of a sign-in push
+`notifications/progress` mid-request and then wait on a `credential/bootstrap/respond`
+notification correlated to the in-flight call on the same connection (`uds-transport`
+Requirement 8.9, 10.6). That shape needs a long-lived duplex connection held open across human
+think-time, which is why it is confined to the sign-in: a browser login has a person in it and
+cannot be answered any other way. A listing has nobody in it: it answers from as many pages as
+the instance returns, with a token refresh ahead of them where the sign-in needs one, and so is a
+one-shot call under `uds-transport` Requirement 10.1 — one connection, one request, one response
+line, close.
+
+**Several profiles from one sign-in.** The sequence is three calls, and the middle one is why the
+listings exist:
+
+1. `credential/bootstrap` the credential. A first bootstrap overwrites nothing, so no approval is
+   raised, and the sign-in resolves and reports a pair (AC 12).
+2. `credential/accounts` for that credential, then `credential/roles` for each account of
+   interest, to learn the pairs the sign-in holds and which of them the credential already serves.
+3. `credential/bootstrap` again with `allowed_roles` set to the chosen set. That changes a stored
+   setting, so it is a replace gated on verified presence (AC 10, AC 11), and AC 10 requires the
+   approval to name every pair the bootstrap stores — one approval for the whole set, not one per
+   pair.
+
+Step 3 is a bootstrap and a bootstrap runs the provider sign-in, so the whole set costs a second
+interactive browser login as well as that one approval. Setting `allowed_roles` on a credential
+without replacing its sign-in is `credential-config-editing`'s subject, not this spec's, and that
+spec is not in this tree, so the second bootstrap is the only specified way to the set.
+
+Afterwards each AWS CLI profile names the one credential and its own `account_id` and `role_name`
+on `credential/get` (AC 4), which is the outcome Requirement 17 exists for.
+
+**The servable flag reports AC 10, it does not relax it.** The flag is a projection of the rule as
+the requirement states it — stored pair, or a member of `allowed_roles` — computed from the
+credential's own entry, with no second notion of reach to keep in step. An account's flag is that
+same rule read over the entry alone: true when the stored pair or any listed pair names the
+account, so `credential/accounts` decides it from the `ListAccounts` page in hand and never walks
+an account's roles to find out. Should AC 10 ever widen what a credential may serve, the flag's
+shape does not change; it reads true for more entries. A client that ignores it loses nothing but
+a round trip: the pair it offers is refused with `ROLE_NOT_ALLOWED` at `credential/get`, audited
+either way (AC 8).
+
+**Two methods, not one with an optional `account_id`.** Listing a sign-in's accounts and listing
+one account's roles are two operations, and Requirement 10 AC 1 prohibits one method that reads
+the shape of its params to decide which of two it is performing. An optional `account_id` would
+also make the field mean "which operation" alongside "which account", so a client that omitted it
+by mistake would get the other listing rather than an error; required, it is one value validated
+at deserialize time (AC 2), with no half-pair case behind it. What the split costs is one more
+method name, and nothing else: the two listings share a subject, a disclosure class, and every
+restriction AC 14 places on them, so no rule has to be divided between them.
+Requirement 13 AC 7's split of `credential/list` from `environment/describe` reaches neither: that
+one separated two colliding result caps, one capped at what names a credential and the other
+carrying projection inputs, which no single method could carry without the per-carrier field set
+AC 7 rules out. The two listings collide over nothing.
+
+**The token is renewed rather than refused.** An Identity Center access token lives hours and a
+refresh token lives days, so the common state of a stored sign-in asked for a list is a stale
+access token with a good refresh token. Refusing there would send a user to a browser to read a
+list, which is the opposite of what the listing is for, so each method renews exactly as an
+unattended renewal does (`aws-idc-sso-sign-in` Requirement 5.2) and reports `REAUTH_REQUIRED`
+where that renewal reports it and where Identity Center refuses the token the listing itself
+presents, which 5.3 covers at every call made with that token. The consequence is that a listing
+is a write path: a refresh rotates the refresh token and reseals `sso_token.enc`, which is a
+renewal in the sense `drift-detection` Requirement 5.8 enumerates, so it runs the shared
+verification step under the caller's write lock — the same way the on-demand renewal behind
+`credential/get` does, and for the same reason. The listing itself writes no load-bearing file, so
+the write is the renewal's, not the method's.
+
+#### Platform considerations
+
+Neither listing carries a transport assumption, and that is deliberate. Neither sends a
+mid-request notification or waits for a correlated respond notification, so each needs only
+request/response framing over a byte stream and an identity sampled once per connection — the floor
+`uds-transport` (`design.md`, Platform considerations) names for a non-Unix transport. The sign-in
+flow keeps its notification traffic because an interactive browser login has no other shape, and
+it pays for it: it holds one of the 128 connection slots (`uds-transport` Requirement 8.6) for as
+long as a person takes to decide.
+
+Reversing this — giving a listing a streamed, mid-request picker of its own — is the one-way
+part. It would move the listing out of the dispatcher's one-shot path into the
+`serve_connection` interception that `credential/bootstrap` and `credential/login` use, add it to
+the respond-slot routing, and make every carrier that serves it prove it can hold a duplex
+conversation across think-time rather than merely frame a line. Keeping the listings plain is
+therefore a two-way door in the other direction: a future picker can be built on top of them, and
+nothing has to be torn out to get there.
 
 ## Socket discovery
 
@@ -577,7 +766,8 @@ session it ends.
 Open questions:
 
 - **Identity record.** A logout keeps `identity.enc`, the record of who signed in that
-  aws-login-identity defines, so the next sign-in compares against it. Only `aws-login` writes it.
+  aws-login-identity defines, so the next sign-in compares against it. `aws-login` and the AWS
+  sources aws-identity-replace names write it.
 - **MFA sessions.** An `aws-iam-user` credential with MFA keeps a session file next to its key. A
   logout that drops only the session would be a sign-out for it; it is currently refused.
 
@@ -692,11 +882,22 @@ guess would ship.
 | `crates/credsd-daemon/src/server/dispatch.rs` | Pair checks, default-pair folding, and the audit line (Req 17 AC 1, 3, 4, 8). |
 | `crates/credsd-core/src/rpc/methods.rs` | `ProviderParamsSso.allowed_roles` is `Option<Vec<RolePair>>`, so absent and empty differ (Req 17 AC 11). |
 | `crates/credsd-daemon/src/server/bootstrap.rs` | `same_provider_source` reads an `aws-idc-sso` entry at the entry check and again at commit against the staged source; `bootstrap_sso` keeps a stored pair instead of prompting; `describe_overwrite` names each changed setting and what the sign-in keeps (Req 17 AC 11). |
+| `crates/credsd-core/src/{error,rpc/mod}.rs`, `crates/credsd-core/src/providers/mod.rs` | `DaemonError::ProviderRefused`, the `PROVIDER_REFUSED` code, and `providers::sdk_failure`'s classification of every AWS SDK failure (Req 8 AC 9). |
+| `crates/credsd-daemon/src/credential_store.rs`, `crates/credsd-daemon/src/server/{dispatch,bootstrap}.rs` | `Lookup::Refused` and `provider_code`/`provider_failure` carry the class from the provider to the wire, so a sign-in or renewal failure is not reported as `INTERNAL` (Req 8 AC 9). |
+| `crates/credsd-core/src/providers/sso.rs` | `get_role_credentials` maps `UnauthorizedException` to `ReauthRequired` and `renew_role` answers it with the browser challenge, so a revoked token asks for a login rather than for a changed request (Req 8 AC 9, Req 3 AC 5). |
+| `crates/credsd-core/src/rpc/uds.rs`, `crates/credsd-client/src/lib.rs` | `error_to_daemon` maps `PROVIDER_REFUSED` onto `DaemonError::ProviderRefused` and the client library onto `ClientError::Refused`, so a Rust consumer acts on the class without reading the message (Req 8 AC 9). |
+| `crates/credsd-core/src/rpc/methods.rs` | `METHOD_CREDENTIAL_ACCOUNTS` and `METHOD_CREDENTIAL_ROLES`; the params and result types of both, each entry carrying the one `servable` marker; `account_id` and `role_name` on `BootstrapResult` (Req 17 AC 12-13). |
+| `crates/credsd-daemon/src/server/dispatch.rs` | Two `Method` variants and the two `exposed` arms that serve them on UDS (Req 13 AC 2); the two handlers, which renew the token, refuse a source that is not `aws-idc-sso`, refuse a result that would not frame, and audit the credential with the number of entries served (Req 17 AC 14). |
+| `crates/credsd-core/src/providers/sso.rs` | `list_accounts` and `list_roles` answer both listings as they answer the bootstrap pickers; each walks every `next_token` page, which is what AC 13's unpaginated result is (Req 17 AC 13). An entry point yields the access token a listing presents, since the expiry check and the `refresh_token` grant behind `renew_role` are not reachable from outside the provider (Req 17 AC 14). |
+| `crates/credsd-daemon/src/credential_store.rs` | A listing's renewal is the renewal already defined here, not a second one: it runs through the same per-uid write lock and the same checked verification inside the hold, on the renewal lock budget (`drift-detection` Requirements 5.8, 5.9). Renewing in a handler instead would skip that verification and race a concurrent `credential/get` on the rotating refresh token (Req 17 AC 6, AC 14). |
+| `crates/credsd-daemon/src/server/bootstrap.rs` | The commit reports the pair it stored on the bootstrap result, whatever resolved it — the request, the stored pair, a selection, or a value the client supplied to a failed listing (Req 17 AC 12). |
+| `docs/api/openrpc.json`, `docs/reference/api.md` | The two methods with their params, results, and `servable`; `INTERNAL`'s reason list gains `result_too_large`. The `credential/bootstrap` result is described as one schema whose fields are independently optional — `credential`, `identity`, `boundary`, and now `account_id` and `role_name` — rather than as exclusive variants, since a bootstrap that sets a boundary on an `aws-idc-sso` credential returns the boundary and the pair together and no one variant matches it (Req 17 AC 12-14). |
 
 ## Security considerations
 
-- **No bearer token on UDS.** Peer credentials are the authentication; there is no listener a
-  non-owning user can reach (Req 9 AC 5). A compatibility proxy's bearer token and the rule that
+- **No bearer token on UDS.** Peer credentials are the authentication, and reaching the socket
+  grants nothing: the system socket is world-connectable and the peer uid's caller root is the
+  gate (Req 9 AC 5). A compatibility proxy's bearer token and the rule that
   a model never receives Material are run-time tooling's to enforce (Req 13).
 - **`Material` and `CredentialResult` are `Zeroize + ZeroizeOnDrop`**, and `Material`'s
   `Debug` is hand-written so no secret reaches a log through `{:?}` on it or on any struct
@@ -716,3 +917,11 @@ guess would ship.
   daemon audits each selected pair.
 - **Bounded input.** `MAX_LINE_LEN` caps the buffer one message can force a transport to hold,
   so a peer that never sends a newline cannot drive it to grow without limit.
+
+## Dependencies
+
+- **`aws-smithy-types`** (`credsd-core`, dev-dependency). `sdk_failure`'s status backstop reads an
+  `SdkError`'s HTTP response, so a test that exercises it has to build one, and an `HttpResponse`
+  needs an `SdkBody`. No `aws-sdk-*` crate re-exports `SdkBody`, so the type is only reachable from
+  the Smithy crate that defines it. Dev-only: nothing in the shipped binaries names it, and the
+  version it resolves to is the one the AWS SDK crates already pull in.

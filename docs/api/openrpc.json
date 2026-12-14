@@ -63,14 +63,7 @@
       "result": {
         "name": "result",
         "schema": {
-          "oneOf": [
-            {
-              "$ref": "#/components/schemas/OkResult"
-            },
-            {
-              "$ref": "#/components/schemas/AwsLoginBootstrapResult"
-            }
-          ]
+          "$ref": "#/components/schemas/BootstrapResult"
         }
       },
       "errors": [
@@ -82,6 +75,9 @@
         },
         {
           "$ref": "#/components/errors/ProviderUnavailable"
+        },
+        {
+          "$ref": "#/components/errors/ProviderRefused"
         },
         {
           "$ref": "#/components/errors/AuthTimeout"
@@ -223,6 +219,9 @@
         },
         {
           "$ref": "#/components/errors/ProviderUnavailable"
+        },
+        {
+          "$ref": "#/components/errors/ProviderRefused"
         },
         {
           "$ref": "#/components/errors/Internal"
@@ -451,6 +450,9 @@
           "$ref": "#/components/errors/ProviderUnavailable"
         },
         {
+          "$ref": "#/components/errors/ProviderRefused"
+        },
+        {
           "$ref": "#/components/errors/AuthTimeout"
         },
         {
@@ -648,6 +650,134 @@
       ],
       "x-deny-unknown-params": true,
       "description": "Merges into the existing tags: keys not named keep their values, and a key in set that already exists takes the new value; credential/bootstrap with tags instead replaces the whole set. Ungated. A key in both set and unset (after folding), or a result that breaks the tag grammar or the 32-tag limit, is INVALID_PARAMS and writes nothing. An unknown or unauthorized credential is CREDENTIAL_NOT_FOUND."
+    },
+    {
+      "name": "credential/accounts",
+      "summary": "List every account one aws-idc-sso sign-in holds.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "credential",
+          "schema": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "required": true
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AccountsResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/CredentialNotFound"
+        },
+        {
+          "$ref": "#/components/errors/RoleSelectionUnsupported"
+        },
+        {
+          "$ref": "#/components/errors/ReauthRequired"
+        },
+        {
+          "$ref": "#/components/errors/ProviderRefused"
+        },
+        {
+          "$ref": "#/components/errors/ProviderUnavailable"
+        },
+        {
+          "$ref": "#/components/errors/ConfigDrifted"
+        },
+        {
+          "$ref": "#/components/errors/ConfigInvalid"
+        },
+        {
+          "$ref": "#/components/errors/IntegrityUnverifiable"
+        },
+        {
+          "$ref": "#/components/errors/CustodyBroken"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-carriers": [
+        "uds"
+      ],
+      "x-deny-unknown-params": true,
+      "description": "One request, one response: no progress notifications and no selection to answer. Carries no material. Ungated — neither the request's claim and scope nor the credential's approval gates take part, and verified presence is not required, because nothing is minted. Drift and custody apply as they do to every serve. The sealed access token is renewed as an unattended renewal would renew it, so REAUTH_REQUIRED names the credential and remediates with credential/login for it; an unknown or unauthorized credential is CREDENTIAL_NOT_FOUND, and a credential whose source is not aws-idc-sso is ROLE_SELECTION_UNSUPPORTED after that check. The result is unpaginated — every account in one response, no cursor and no limit — and one that would not fit a protocol line is refused as INTERNAL with data.reason result_too_large rather than emitted truncated."
+    },
+    {
+      "name": "credential/roles",
+      "summary": "List every role one aws-idc-sso sign-in holds in one account.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "credential",
+          "schema": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "required": true
+        },
+        {
+          "name": "account_id",
+          "schema": {
+            "$ref": "#/components/schemas/AccountId"
+          },
+          "required": true,
+          "description": "The account to list. Required and validated at deserialization, so no request can present half a pair."
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RolesResult"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/InvalidParams"
+        },
+        {
+          "$ref": "#/components/errors/CredentialNotFound"
+        },
+        {
+          "$ref": "#/components/errors/RoleSelectionUnsupported"
+        },
+        {
+          "$ref": "#/components/errors/ReauthRequired"
+        },
+        {
+          "$ref": "#/components/errors/ProviderRefused"
+        },
+        {
+          "$ref": "#/components/errors/ProviderUnavailable"
+        },
+        {
+          "$ref": "#/components/errors/ConfigDrifted"
+        },
+        {
+          "$ref": "#/components/errors/ConfigInvalid"
+        },
+        {
+          "$ref": "#/components/errors/IntegrityUnverifiable"
+        },
+        {
+          "$ref": "#/components/errors/CustodyBroken"
+        },
+        {
+          "$ref": "#/components/errors/Internal"
+        }
+      ],
+      "x-carriers": [
+        "uds"
+      ],
+      "x-deny-unknown-params": true,
+      "description": "credential/accounts for one account's roles, under every rule that method carries. account_id is required: a method that read its params to decide which of two listings to perform would be an overload, and an optional field would mean 'which operation' alongside 'which account'. An account the instance refuses is PROVIDER_REFUSED. The result is unpaginated, and one that would not fit a protocol line is refused as INTERNAL with data.reason result_too_large."
     },
     {
       "name": "boundary/set",
@@ -1248,21 +1378,6 @@
           "email"
         ]
       },
-      "AwsLoginBootstrapResult": {
-        "type": "object",
-        "properties": {
-          "credential": {
-            "$ref": "#/components/schemas/Name"
-          },
-          "identity": {
-            "$ref": "#/components/schemas/Identity"
-          }
-        },
-        "required": [
-          "credential",
-          "identity"
-        ]
-      },
       "Identity": {
         "type": "object",
         "description": "Who an aws_login sign-in authorized, as sts:GetCallerIdentity reported it.",
@@ -1488,6 +1603,7 @@
           "ROLE_NOT_ALLOWED",
           "ROLE_SELECTION_UNSUPPORTED",
           "PROVIDER_UNAVAILABLE",
+          "PROVIDER_REFUSED",
           "INTERNAL",
           "CONFIG_DRIFTED",
           "CONFIG_INVALID",
@@ -1719,6 +1835,61 @@
           },
           {
             "type": "object",
+            "description": "Identity Center would not list the sign-in's accounts, so there is no list to choose from: respond with an account id. An answer that is not twelve digits is VALIDATION_ERROR with data.reason malformed_step_answer and the sign-in is over.",
+            "properties": {
+              "type": {
+                "const": "enter_account_id"
+              },
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "listing_refused",
+                  "listing_unavailable"
+                ],
+                "description": "Why the listing failed, classed as every provider failure is: listing_refused when Identity Center refused the listing, listing_unavailable when the call was throttled, unavailable, timed out, or could not be placed in either class."
+              },
+              "detail": {
+                "type": "string",
+                "description": "Identity Center's own text, where it gave one. Key on reason and never on this."
+              }
+            },
+            "required": [
+              "type",
+              "reason"
+            ]
+          },
+          {
+            "type": "object",
+            "description": "Respond with a role name. Sent after an answered enter_account_id, or alone when the account is settled and only the role listing failed. An answer that is not a valid role name is VALIDATION_ERROR with data.reason malformed_step_answer.",
+            "properties": {
+              "type": {
+                "const": "enter_role_name"
+              },
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "listing_refused",
+                  "listing_unavailable"
+                ],
+                "description": "Why the listing failed, classed as every provider failure is: listing_refused when Identity Center refused the listing, listing_unavailable when the call was throttled, unavailable, timed out, or could not be placed in either class."
+              },
+              "account_id": {
+                "type": "string",
+                "description": "The account the role will be in: the settled one, or the one just answered to enter_account_id. Always present."
+              },
+              "detail": {
+                "type": "string",
+                "description": "Identity Center's own text, where it gave one. Key on reason and never on this."
+              }
+            },
+            "required": [
+              "type",
+              "reason",
+              "account_id"
+            ]
+          },
+          {
+            "type": "object",
             "properties": {
               "type": {
                 "const": "mfa_required"
@@ -1827,13 +1998,36 @@
                 ],
                 "x-open-enum": true,
                 "description": "Identity tier of the credential. Absent keeps the tier a credential already has, and means `human` for a new one."
+              },
+              "remote": {
+                "type": "boolean",
+                "default": false,
+                "description": "Sign in with the device-code flow instead of authorization code with PKCE. Taken from each request, never kept from the stored credential."
+              },
+              "callback_port": {
+                "type": "integer",
+                "minimum": 1024,
+                "maximum": 65535,
+                "description": "Fixed loopback port for the authorization-code redirect. Absent binds an ephemeral port."
               }
             },
             "required": [
               "type",
               "start_url",
               "sso_region"
-            ]
+            ],
+            "not": {
+              "properties": {
+                "remote": {
+                  "const": true
+                }
+              },
+              "required": [
+                "remote",
+                "callback_port"
+              ]
+            },
+            "description": "The device-code flow binds no loopback listener, so `remote` and `callback_port` together are refused."
           },
           {
             "type": "object",
@@ -2413,6 +2607,117 @@
             ]
           }
         }
+      },
+      "AccountId": {
+        "type": "string",
+        "pattern": "^[0-9]{12}$",
+        "description": "An AWS account id: twelve ASCII digits. Validated at deserialization; a violation is INVALID_PARAMS, naming the field and the rule and never the value."
+      },
+      "RoleName": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9+=,.@_-]{1,64}$",
+        "description": "An Identity Center role name: 1 to 64 characters from A-Z a-z 0-9 + = , . @ _ -. Validated at deserialization."
+      },
+      "AccountEntry": {
+        "type": "object",
+        "description": "One account the sign-in holds. servable is whether the credential would serve a pair in this account today: its stored pair, or an allowed_roles pair, names the account. Computed from the credential's own entry and nothing else.",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/AccountId"
+          },
+          "name": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "servable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "email",
+          "servable"
+        ]
+      },
+      "RoleEntry": {
+        "type": "object",
+        "description": "One role the sign-in holds in the account asked about, with AccountEntry.servable's meaning read over the pair itself.",
+        "properties": {
+          "name": {
+            "$ref": "#/components/schemas/RoleName"
+          },
+          "servable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "servable"
+        ]
+      },
+      "AccountsResult": {
+        "type": "object",
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountEntry"
+            }
+          }
+        },
+        "required": [
+          "credential",
+          "accounts"
+        ]
+      },
+      "RolesResult": {
+        "type": "object",
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "account_id": {
+            "$ref": "#/components/schemas/AccountId"
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoleEntry"
+            }
+          }
+        },
+        "required": [
+          "credential",
+          "account_id",
+          "roles"
+        ]
+      },
+      "BootstrapResult": {
+        "type": "object",
+        "description": "Every field is independently optional rather than one of a set of exclusive variants: a bootstrap that sets a boundary on an aws-idc-sso credential reports the boundary and the pair together, and no variant would match it. `credential` is present whenever any other field is. An aws-login sign-in reports `identity`; an aws-idc-sso sign-in reports `account_id` and `role_name`, whatever resolved them — the request, the credential's stored pair, a selection the client answered, or a value it supplied to a failed listing. Neither is Material: the two values identify an assignment rather than minting anything. A bootstrap that stores no pair reports neither.",
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "identity": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "boundary": {
+            "$ref": "#/components/schemas/BoundarySetResult"
+          },
+          "account_id": {
+            "$ref": "#/components/schemas/AccountId"
+          },
+          "role_name": {
+            "$ref": "#/components/schemas/RoleName"
+          }
+        }
       }
     },
     "errors": {
@@ -2446,7 +2751,7 @@
       },
       "AuthTimeout": {
         "code": -32000,
-        "message": "Interactive sign-in did not complete in time.",
+        "message": "Interactive sign-in did not complete in time. data.reason is \"redirect_timeout\" when no aws_idc_sso authorization-code redirect arrived, and absent for any other timeout.",
         "data": {
           "code": "AUTH_TIMEOUT"
         }
@@ -2495,7 +2800,7 @@
       },
       "Internal": {
         "code": -32000,
-        "message": "A domain failure with no more specific code.",
+        "message": "A domain failure with no more specific code, and no action for the caller. data.reason names the failure where there is one: result_too_large for a listing whose result does not fit one protocol line.",
         "data": {
           "code": "INTERNAL"
         }
@@ -2518,6 +2823,13 @@
       "MethodNotFound": {
         "code": -32601,
         "message": "Unknown method, or not exposed on this carrier."
+      },
+      "ProviderRefused": {
+        "code": -32000,
+        "message": "The credential provider refused what was presented; the same request cannot succeed. data.reason is \"auth_code_refused\" when the IAM Identity Center instance refused the authorization-code registration; bootstrapping with remote runs the device-code flow instead.",
+        "data": {
+          "code": "PROVIDER_REFUSED"
+        }
       },
       "ProviderUnavailable": {
         "code": -32000,
@@ -2563,7 +2875,7 @@
       },
       "ValidationError": {
         "code": -32000,
-        "message": "A param was well formed but its content failed a check; data.reason names the check. Nothing was done.",
+        "message": "A value was well formed but its content failed a check; data.reason names the check (malformed_step_answer for an interactive step answer). Nothing was done.",
         "data": {
           "code": "VALIDATION_ERROR"
         }

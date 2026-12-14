@@ -104,8 +104,9 @@ CLI opening the keychain.
      (credential-retrieval-api Requirement 16). This is the same effect as an `iam-user`
      `credential/bootstrap`, for one credential per call.
 
-2.4. The daemon SHALL skip a profile WHEN its name fails `validate_name`, OR no
-     region resolves for it (empty region), OR a credential of that name already
+2.4. The daemon SHALL skip a profile WHEN its name fails `validate_name`, OR its
+     `access_key_id` is not a Signable_Key_ID (`aws-identity-replace` Requirement 1.4),
+     OR no region resolves for it (empty region), OR a credential of that name already
      exists in the caller's `credentials.toml` (import is additive, never a
      clobber). A skip is an outcome, not an error, so the client continues with the
      next profile.

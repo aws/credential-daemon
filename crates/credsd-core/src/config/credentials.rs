@@ -822,6 +822,8 @@ region = "us-east-1"
             role_name: "Developer".into(),
             identity_type: Default::default(),
             allowed_roles: Vec::new(),
+            remote: false,
+            callback_port: None,
         })
     }
 
